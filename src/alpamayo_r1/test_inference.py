@@ -190,7 +190,7 @@ def run_streaming_inference(args, model, model_inputs, _logging: bool = True):
             - ego_history_rot: history trajectory rotations
     """
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        pred_xyz, pred_rot, extra = model.sample_trajectories(
+        pred_xyz, pred_rot, extra = model.sample_trajectories_from_flashdrive(
             data=helper.to_device(model_inputs, "cuda"),
             streaming=True,
             dflash=not args.disable_dflash,
@@ -227,7 +227,7 @@ def run_non_streaming_inference(args, model, model_inputs, _logging: bool = True
     Run non-streaming inference with sliding window inputs.
     """
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        pred_xyz, pred_rot, extra = model.sample_trajectories(
+        pred_xyz, pred_rot, extra = model.sample_trajectories_from_flashdrive(
             data=helper.to_device(model_inputs, "cuda"),
             streaming=False,
             dflash=not args.disable_dflash,
@@ -287,6 +287,7 @@ def create_inputs(args, clip_id, processor, streaming=False):
 
 
 def flashdrive_inference(args, model, processor):
+    logger.info("Loading inputs...")
     if not args.disable_streaming:
         all_inputs = create_inputs(
             args=args,
@@ -301,6 +302,7 @@ def flashdrive_inference(args, model, processor):
             processor=processor,
             streaming=False,
         )
+    logger.info("Warmup")
     warmup_steps = args.warmup_steps
     warmup_model(args, model, processor, all_inputs)
 
@@ -318,7 +320,7 @@ def flashdrive_inference(args, model, processor):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model_path", type=str, default="nvidia/Alpamayo-R1-10B")
+    parser.add_argument("--model_path", type=str, default="FlashDriveVLA/Alpamayo-R1-10B-finetuned")
     parser.add_argument("--warmup_steps", type=int, default=3)
     parser.add_argument("--num_steps", type=int, default=120)
     parser.add_argument("--seed", type=int, default=42)
@@ -328,7 +330,7 @@ if __name__ == "__main__":
     parser.add_argument("--time_step_us", type=int, default=100_000)
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--draft_model_path", type=str, default="FlashDriveVLA/Alpamayo-R1-10B-DFlash")
-    parser.add_argument("--quantized_model_path", type=str, default="FlashDriveVLA/Alpamayo-R1-10B-PARO")
+    parser.add_argument("--quantized_model_path", type=str, default="FlashDriveVLA/Alpamayo-R1-10B-finetuned-PARO")
     parser.add_argument("--disable_compile", action="store_true")
     parser.add_argument("--disable_streaming", action="store_true")
     parser.add_argument("--disable_dflash", action="store_true")

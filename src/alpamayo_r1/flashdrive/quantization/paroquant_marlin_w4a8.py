@@ -250,17 +250,25 @@ class MarlinW4A8Linear(nn.Module):
                               strict, missing_keys, unexpected_keys, error_msgs):
         """Override to allow loading Marlin buffers whose shapes differ from
         the empty(0) placeholders created in __init__."""
+        # Directly assign buffers, bypassing shape checks.
+        # Pop handled keys and temporarily hide the buffer names from
+        # self._buffers so that super()'s default logic doesn't re-check
+        # them and report false missing keys.
+        handled = {}
         for name in list(self._buffers.keys()):
             key = prefix + name
             if key in state_dict:
                 self._buffers[name] = state_dict.pop(key)
+                handled[name] = self._buffers.pop(name)
             elif strict:
                 missing_keys.append(key)
-        # Let nn.Module handle any remaining (e.g. bias Parameter)
+        # Let nn.Module handle any remaining (e.g. bias)
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata,
             strict, missing_keys, unexpected_keys, error_msgs,
         )
+        # Restore handled buffers
+        self._buffers.update(handled)
 
     @torch.no_grad()
     def forward(self, x: torch.Tensor) -> torch.Tensor:

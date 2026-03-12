@@ -31,9 +31,6 @@ pip install --no-build-isolation .
 python src/alpamayo_r1/test_inference.py
 ```
 
-<br>
-
-
 ## Citation
 
 ```bibtex

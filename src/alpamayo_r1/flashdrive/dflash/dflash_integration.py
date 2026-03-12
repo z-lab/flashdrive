@@ -957,7 +957,7 @@ def load_dflash_draft_model(
     device: str | torch.device = "cuda",
     dtype: torch.dtype = torch.bfloat16,
     dflash_path: str | Path | None = None,
-    local_files_only: bool = True,
+    local_files_only: bool = False,
 ):
 
     if dflash_path is None:
@@ -1004,7 +1004,7 @@ def create_dflash_accelerator(
     draft_model_name_or_path: str = "~/exp/dflash",
     config: DFlashConfig | None = None,
     dflash_path: str | Path | None = None,
-    local_files_only: bool = True,
+    local_files_only: bool = False,
 ):
     device = next(alpamayo_model.parameters()).device
     dtype = next(alpamayo_model.parameters()).dtype
@@ -1070,7 +1070,7 @@ def setup_dflash_for_model(
     model: nn.Module,
     draft_model_name_or_path: str,
     dflash_path: str | Path | None = None,
-    local_files_only: bool = True,
+    local_files_only: bool = False,
 ):
     device = next(model.parameters()).device
     dtype = next(model.parameters()).dtype
