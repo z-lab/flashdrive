@@ -25,18 +25,6 @@ cd kernels
 pip install --no-build-isolation .
 ```
 
-### Download Models
-
-The model require HuggingFace access. Request access, then log in:
-
-```bash
-hf auth login
-```
-
-- [FlashDrive Weight](https://huggingface.co/nvidia/Alpamayo-R1-10B)
-- [FlashDrive Draft Model Weight](https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles)
-- [FlashDrive ParoQuant Weight]()
-
 ### Inference
 
 ```bash
