@@ -5,7 +5,7 @@
 <br>
 
 <div align="center">
-  <img src="assets/sppedup.png" alt="FlashDrive v.s. Alpamayo1" width="100%">
+  <img src="assets/speedup.png" alt="FlashDrive v.s. Alpamayo1" width="100%">
 </div>
 
 
