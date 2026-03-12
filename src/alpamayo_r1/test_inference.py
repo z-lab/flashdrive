@@ -23,12 +23,12 @@ import logging
 import torch
 import time
 import numpy as np
-from alpamayo_r1.models.alpamayo_r1_unified import FlashDriveAlpamayoR1
+from alpamayo_r1.models.alpamayo_r1 import FlashDriveAlpamayoR1
 from alpamayo_r1.load_physical_aiavdataset import load_physical_aiavdataset
 from alpamayo_r1 import helper
-from alpamayo_r1.utils.dflash import setup_dflash_for_model
-from alpamayo_r1.utils.quantization import load_paroquant_pretrained, convert_model_to_marlin_w4a8
-from alpamayo_r1.utils.system import fuse_expert_projections
+from alpamayo_r1.flashdrive.dflash import setup_dflash_for_model
+from alpamayo_r1.flashdrive.quantization import load_paroquant_pretrained
+from alpamayo_r1.flashdrive.system import fuse_expert_projections
 
 logging.basicConfig(
     level=logging.INFO,
@@ -318,7 +318,7 @@ def flashdrive_inference(args, model, processor):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model_path", type=str, default="/home/zhijian/zekai/alpamayo_dev/Alpamayo-FlashDrive")
+    parser.add_argument("--model_path", type=str, default="nvidia/Alpamayo-R1-10B")
     parser.add_argument("--warmup_steps", type=int, default=3)
     parser.add_argument("--num_steps", type=int, default=120)
     parser.add_argument("--seed", type=int, default=42)
@@ -327,8 +327,8 @@ if __name__ == "__main__":
     parser.add_argument("--t0_us", type=int, default=1_700_000)
     parser.add_argument("--time_step_us", type=int, default=100_000)
     parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument("--draft_model_path", type=str, default="/home/zhijian/zekai/alpamayo_dev/Alpamayo-DFlash")
-    parser.add_argument("--quantized_model_path", type=str, default="/home/zhijian/zekai/alpamayo_dev/Alpamayo-W4A16/paroquant.pt")
+    parser.add_argument("--draft_model_path", type=str, default="FlashDriveVLA/Alpamayo-R1-10B-DFlash")
+    parser.add_argument("--quantized_model_path", type=str, default="FlashDriveVLA/Alpamayo-R1-10B-PARO")
     parser.add_argument("--disable_compile", action="store_true")
     parser.add_argument("--disable_streaming", action="store_true")
     parser.add_argument("--disable_dflash", action="store_true")
@@ -347,12 +347,11 @@ if __name__ == "__main__":
         processor = helper.get_processor(model.tokenizer)
     else:
         model = load_paroquant_pretrained(
-            model_path=args.model_path,
-            paro_checkpoint=args.quantized_model_path,
+            base_model_path=args.model_path,
+            save_path=args.quantized_model_path,
             mode="streaming" if not args.disable_streaming else "non-streaming",
             device=args.device,
         )
-        convert_model_to_marlin_w4a8(model)
         processor = helper.get_processor(model.tokenizer)
         fuse_expert_projections(model)
 
