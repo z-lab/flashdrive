@@ -199,6 +199,15 @@ class MarlinW4A8Linear(nn.Module):
         self.bias = None
 
     def load_from_awq(self, awq_qweight, awq_scales, awq_qzeros, bias=None):
+        """AWQ int32 buffers → Marlin W4A8 format (on same device as inputs)."""
+        from vllm import _custom_ops as ops
+        from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+            awq_to_marlin_zero_points,
+            marlin_act_int8_process_scales,
+            marlin_make_empty_g_idx,
+            marlin_make_workspace_new,
+            marlin_permute_scales,
+        )
 
         dev = awq_qweight.device
         K, N = self.in_features, self.out_features
@@ -236,6 +245,22 @@ class MarlinW4A8Linear(nn.Module):
             self.register_buffer("bias", bias)
         else:
             self.bias = None
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata,
+                              strict, missing_keys, unexpected_keys, error_msgs):
+        """Override to allow loading Marlin buffers whose shapes differ from
+        the empty(0) placeholders created in __init__."""
+        for name in list(self._buffers.keys()):
+            key = prefix + name
+            if key in state_dict:
+                self._buffers[name] = state_dict.pop(key)
+            elif strict:
+                missing_keys.append(key)
+        # Let nn.Module handle any remaining (e.g. bias Parameter)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata,
+            strict, missing_keys, unexpected_keys, error_msgs,
+        )
 
     @torch.no_grad()
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -410,3 +435,101 @@ def convert_model_to_marlin_w4a8(model):
         mod.qlinear = marlin
         n += 1
     return n
+
+
+def save_paroquant_pretrained(model: nn.Module, save_path: str) -> None:
+    """Save a fully converted W4A8 model via HuggingFace save_pretrained.
+
+    Saves config.json + sharded safetensors containing Marlin-format
+    weights, rotation parameters, and (optionally fused) expert weights.
+    """
+    import json as _json
+    from pathlib import Path
+
+    save_path = str(save_path)
+    model.save_pretrained(save_path)
+
+    # Write a small marker so load knows this is W4A8 Marlin format
+    meta = {
+        "format": "paroquant_marlin_w4a8",
+        "num_quantized_layers": sum(
+            1 for _, m in model.named_modules()
+            if type(m).__name__ == "MarlinW4A8Linear"
+        ),
+    }
+    Path(save_path, "w4a8_config.json").write_text(_json.dumps(meta, indent=2))
+    logger.info(f"Saved W4A8 model to {save_path}")
+
+
+def load_paroquant_pretrained(
+    save_path: str,
+    base_model_path: str,
+    *,
+    mode: str = "streaming",
+    device: str = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
+) -> nn.Module:
+    """Load a saved W4A8 model.
+
+    Reconstructs the exact module tree (RotateLinearInt4 + MarlinW4A8Linear
+    for VLM, unfused nn.Linear for expert), then fills in weights from the
+    saved safetensors via ``load_state_dict``.
+
+    Args:
+        save_path: Directory written by ``save_w4a8_pretrained``.
+        base_model_path: Path to the original AlpamayoR1 pretrained model.
+            Only the *architecture* (config + module layout) is used;
+            the base weights are discarded and replaced by the saved W4A8
+            weights.
+        mode: ``"streaming"`` or ``"non-streaming"``.
+        device: Target device.
+        dtype: Model dtype (default bfloat16).
+    """
+    from pathlib import Path
+
+    from alpamayo_r1.models.alpamayo_r1 import FlashDriveAlpamayoR1
+    from alpamayo_r1.flashdrive.system import patch_for_torch_compile
+    from .rotation_linear import RotateLinearInt4
+    from .qmodule import WQLinear
+    import paroquant_kernels as _pq_kernels  # noqa: F401 — registers rotation ops
+
+    model = FlashDriveAlpamayoR1.from_pretrained(base_model_path, dtype=dtype)
+    patch_for_torch_compile(model, mode=mode, fuse_qkv=False, fuse_gate_up=False)
+    replace_linears_with_rotate_linear(model, target="vlm", init_only=True)
+
+    n_marlin = 0
+    for _, mod in model.named_modules():
+        if isinstance(mod, RotateLinearInt4) and isinstance(mod.qlinear, WQLinear):
+            wq = mod.qlinear
+            mod.qlinear = MarlinW4A8Linear(wq.in_features, wq.out_features, wq.group_size)
+            n_marlin += 1
+
+    _wrap_rotate_linears(model, target="vlm")
+    model._patched_for_compile = True
+
+    save_dir = Path(save_path)
+    safetensor_files = sorted(save_dir.glob("model*.safetensors"))
+    if safetensor_files:
+        from safetensors.torch import load_file
+        sd = {}
+        for f in safetensor_files:
+            sd.update(load_file(str(f), device="cpu"))
+    else:
+        pt_file = save_dir / "pytorch_model.bin"
+        sd = torch.load(str(pt_file), map_location="cpu", weights_only=True)
+
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    if missing:
+        # Filter out expected missing (e.g. visual model internals)
+        quant_missing = [k for k in missing if "qlinear" in k or "rotation" in k]
+        if quant_missing:
+            logger.warning(f"Missing quantization keys ({len(quant_missing)}): {quant_missing[:5]}")
+        else:
+            logger.info(f"Missing keys ({len(missing)}, all non-quant — OK)")
+    if unexpected:
+        logger.warning(f"Unexpected keys ({len(unexpected)}): {unexpected[:5]}")
+    del sd
+
+    model = model.to(device)
+    model.eval()
+    return model

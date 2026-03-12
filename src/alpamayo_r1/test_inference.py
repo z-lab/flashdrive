@@ -27,7 +27,7 @@ from alpamayo_r1.models.alpamayo_r1_unified import FlashDriveAlpamayoR1
 from alpamayo_r1.load_physical_aiavdataset import load_physical_aiavdataset
 from alpamayo_r1 import helper
 from alpamayo_r1.utils.dflash import setup_dflash_for_model
-from alpamayo_r1.utils.quantization import load_paroquant_model, convert_model_to_marlin_w4a8
+from alpamayo_r1.utils.quantization import load_paroquant_pretrained, convert_model_to_marlin_w4a8
 from alpamayo_r1.utils.system import fuse_expert_projections
 
 logging.basicConfig(
@@ -346,7 +346,7 @@ if __name__ == "__main__":
         model.eval()
         processor = helper.get_processor(model.tokenizer)
     else:
-        model = load_paroquant_model(
+        model = load_paroquant_pretrained(
             model_path=args.model_path,
             paro_checkpoint=args.quantized_model_path,
             mode="streaming" if not args.disable_streaming else "non-streaming",
