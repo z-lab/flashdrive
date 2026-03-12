@@ -508,6 +508,10 @@ def load_paroquant_pretrained(
     model._patched_for_compile = True
 
     save_dir = Path(save_path)
+    if not save_dir.is_dir():
+        # save_path is a HuggingFace Hub repo ID — download to local cache
+        from huggingface_hub import snapshot_download
+        save_dir = Path(snapshot_download(save_path))
     safetensor_files = sorted(save_dir.glob("model*.safetensors"))
     if safetensor_files:
         from safetensors.torch import load_file
