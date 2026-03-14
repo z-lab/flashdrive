@@ -1,5 +1,5 @@
 # FlashDrive: Flash Vision-Language-Action Inference For Autonomous Driving
-[**Blog**](https://arxiv.org/abs/2511.00088) | [**Model**](https://huggingface.co/nvidia/Alpamayo-R1-10B) | [**Paper (coming soon)**]()
+[**Blog**](https://z-lab.ai/projects/flashdrive/) | [**Model**](https://huggingface.co/nvidia/Alpamayo-R1-10B) | [**Paper (coming soon)**]()
 
 **FlashDrive** is algorithm-system co-design inference framework for [Alpamayo 1](https://huggingface.co/nvidia/Alpamayo-R1-10B), a 10B-parameter Vision-Language-Action model for autonomous driving. It combines streaming inference, speculative reasoning, adaptive action caching, W4A8 quantization and system optimization to accelerate inference while preserving accuracy.
 <br>
