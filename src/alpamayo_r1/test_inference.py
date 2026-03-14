@@ -64,6 +64,7 @@ def create_streaming_inputs(
         List of (model_inputs, is_prefill) tuples
     """
     streaming_inputs = []
+    avdi = helper.create_avdi()
 
     for window_idx in range(num_windows):
         # Calculate t0 for this window
@@ -74,13 +75,13 @@ def create_streaming_inputs(
 
         if window_idx == 0:
             # Prefill: load full 4 frames per camera
-            data = load_physical_aiavdataset(clip_id, t0_us=current_t0, num_frames=4)
+            data = load_physical_aiavdataset(clip_id, t0_us=current_t0, num_frames=4, avdi=avdi)
             frames = data["image_frames"].flatten(0, 1)  # (4, 4, C, H, W) -> (16, C, H, W)
             is_prefill = True
         else:
             # Streaming: load only the newest frame per camera
             # num_frames=1 means only load the frame at current_t0
-            data = load_physical_aiavdataset(clip_id, t0_us=current_t0, num_frames=1)
+            data = load_physical_aiavdataset(clip_id, t0_us=current_t0, num_frames=1, avdi=avdi)
             frames = data["image_frames"].flatten(0, 1)  # (4, 1, C, H, W) -> (4, C, H, W)
             is_prefill = False
 
@@ -132,6 +133,7 @@ def create_non_streaming_inputs(
         List of (model_inputs, is_prefill) tuples
     """
     non_streaming_inputs = []
+    avdi = helper.create_avdi()
 
     for window_idx in range(num_windows):
         # Calculate t0 for this window
@@ -140,7 +142,7 @@ def create_non_streaming_inputs(
         # Window 2: t0_us + 200_000 (need frame at t0+0.2s)
         current_t0 = t0_us + window_idx * time_step_us
 
-        data = load_physical_aiavdataset(clip_id, t0_us=current_t0, num_frames=4)
+        data = load_physical_aiavdataset(clip_id, t0_us=current_t0, num_frames=4, avdi=avdi)
         frames = data["image_frames"].flatten(0, 1)  # (4, 4, C, H, W) -> (16, C, H, W)
 
         messages = helper.create_message(frames)
