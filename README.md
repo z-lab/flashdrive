@@ -4,11 +4,11 @@
 **FlashDrive** is algorithm-system co-design inference framework for [Alpamayo 1](https://huggingface.co/nvidia/Alpamayo-R1-10B), a 10B-parameter Vision-Language-Action model for autonomous driving. It combines streaming inference, speculative reasoning, adaptive action caching, W4A8 quantization and system optimization to accelerate inference while preserving accuracy.
 <br>
 
-<div align="center">
-  <img src="assets/speedup.png" alt="FlashDrive v.s. Alpamayo1" width="100%">
-</div>
-
-
+<p align="center">
+  <a href="https://youtu.be/Y2DgRwcoiX0">
+    <img src="https://img.youtube.com/vi/Y2DgRwcoiX0/maxresdefault.jpg" width="80%">
+  </a>
+</p>
 
 ## Quick Start
 
@@ -30,6 +30,13 @@ pip install --no-build-isolation .
 ```bash
 python src/alpamayo_r1/test_inference.py
 ```
+
+### Evaluation
+We evaluate FlashDrive on Alpamayo 1 running on an RTX PRO 6000. Every stage of the pipeline contributes to the overall speedup; no single optimization would have been sufficient on its own. With FlashDrive, latency drops further to 153ms (4.6×) while ADE even improves.
+
+<div align="center">
+  <img src="assets/speedup.png" alt="FlashDrive v.s. Alpamayo1" width="100%">
+</div>
 
 ## Citation
 
