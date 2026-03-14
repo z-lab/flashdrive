@@ -16,7 +16,7 @@
 import logging
 
 import torch
-from transformers import AutoTokenizer, StoppingCriteria
+from transformers import AutoTokenizer
 
 logger = logging.getLogger(__name__)
 
@@ -40,16 +40,6 @@ def extract_traj_tokens(
 
     The output tokens to be [...<|cot_end|><|meta_action_start|>...<meta_action_end>
         <|future_traj_start|>]<|future_traj|>...<|future_traj_end|>.
-
-    Args:
-        output_tokens (torch.Tensor): The output tokens of shape [B, L].
-        special_token_ids (dict[str, int]): Dictionary mapping special token names to their IDs.
-        tokens_per_future_traj (int): Expected number of trajectory tokens.
-        future_token_start_idx (int): The starting index for trajectory tokens in vocabulary.
-        traj_tokenizer_vocab_size (int): Size of the trajectory tokenizer vocabulary.
-
-    Returns:
-        torch.Tensor: The trajectory tokens of shape [B, tokens_per_future_traj].
     """
     batch_size, seq_len = output_tokens.shape
     device = output_tokens.device
@@ -121,15 +111,7 @@ def extract_traj_tokens(
 
 
 def extract_between_special_tokens(decoded_batch: list[str], token: str) -> list[str]:
-    """Extract text between special tokens.
-
-    Args:
-        decoded_batch (list[str]): the data we extract from
-        token (str): the special token we are interested
-
-    Returns:
-        list: the extracted string
-    """
+    """Extract text between special tokens."""
     start_token = to_special_token(f"{token}_start")
     end_token = to_special_token(f"{token}_end")
 
@@ -163,14 +145,7 @@ def extract_between_special_tokens(decoded_batch: list[str], token: str) -> list
 def extract_text_tokens(
     tokenizer: AutoTokenizer, output_tokens: torch.Tensor
 ) -> dict[str, list[str]]:
-    """Extract text tokens (e.g., cot, meta_action, question, answers) from the output tokens.
-
-    Args:
-        output_tokens (torch.Tensor): The output tokens of shape [B*ns*nj, L].
-
-    Returns:
-        dict[str, list[str]]: A dict containing all text data.
-    """
+    """Extract text tokens (e.g., cot, meta_action, question, answers) from the output tokens."""
     # decode the batch of tokens into strings
     decoded_batch = tokenizer.batch_decode(output_tokens, skip_special_tokens=False)
 
@@ -181,67 +156,12 @@ def extract_text_tokens(
     return extracted_text
 
 
-class StopAfterEOS(StoppingCriteria):
-    """Stopping criteria that stops the generation after one more token is generated
-    after the first EOS token is generated.
-    """
-
-    def __init__(self, eos_token_id: int):
-        """Args:
-        eos_token_id (int): The EOS token ID.
-        """
-        self.eos_token_id = eos_token_id
-        self.eos_found = None
-
-    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, **kwargs) -> bool:
-        """Call the stopping criteria.
-
-        Args:
-            input_ids (torch.LongTensor): The input IDs of shape [B, L].
-            scores (torch.FloatTensor): The scores of shape [B, L, vocab_size].
-
-        Returns:
-            bool: Whether to stop the generation.
-        """
-        batch_size = input_ids.shape[0]
-
-        # Initialize tracking on first call
-        if self.eos_found is None:
-            self.eos_found = torch.zeros(batch_size, dtype=torch.bool, device=input_ids.device)
-
-        if self.eos_found.all():
-            return True
-
-        # Check which sequences have EOS in the last generated token
-        last_tokens = input_ids[:, -1]
-        current_has_eos = last_tokens == self.eos_token_id
-
-        # Update which sequences just found EOS
-        self.eos_found = self.eos_found | current_has_eos
-        return False
-
-
 def replace_padding_after_eos(
     token_ids: torch.Tensor,
     eos_token_id: int,
     pad_token_id: int,
 ) -> torch.Tensor:
-    """Overwrite token IDs after the first EOS token with padding token ID.
-
-    Args:
-        token_ids (torch.Tensor): Token IDs of shape [B, L].
-        eos_token_id (int): The end-of-sequence token ID to search for.
-        pad_token_id (int): The padding token ID to use for masking.
-
-    Returns:
-        torch.Tensor: Token IDs with padding after the first EOS token of shape [B, L].
-
-    Examples:
-        >>> token_ids = torch.tensor([[1, 2, 3, 0, 5, 6], [7, 8, 0, 9, 0, 10]])
-        >>> mask_after_eos(token_ids, eos_token_id=0, pad_token_id=-100)
-        tensor([[   1,    2,    3,    0, -100, -100],
-                [   7,    8,    0, -100, -100, -100]])
-    """
+    """Overwrite token IDs after the first EOS token with padding token ID."""
     batch_size, seq_len = token_ids.shape
 
     # Find positions of EOS tokens

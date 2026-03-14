@@ -1,10 +1,6 @@
-# from llm-awq, modified by Haisheng Chen
-
-import math
 import torch
 import torch.nn as nn
-# Lazy import: gemv_op / gemm_op register torch.ops.awq.* and require
-# the old AWQ CUDA kernels.  Only import when WQLinear.forward() is called.
+
 _awq_ops_loaded = False
 
 
@@ -37,38 +33,30 @@ def calculate_zeros_width(in_features, group_size=128, pack_num=8):
 
 
 def pack_intweight(unpacked_qweight, interleave, kstride):
-    # unpacked_qweight: [N, K]
     N = unpacked_qweight.shape[0]
     K = unpacked_qweight.shape[1]
 
     Packed_Kernel = unpacked_qweight.cpu().numpy().reshape(N, K // 32, 32)
-    # np.arange(32).reshape(4, 4, 2).transpose(1, 0, 2) => [0, 1, 8, 9, 16, 17, 24, 25, ...]
     Packed_Kernel = Packed_Kernel.reshape(N, K // 32, 4, 4, 2).transpose(0, 1, 3, 2, 4)
     Packed_Kernel = Packed_Kernel.reshape(N, K // 32, 32)
 
-    # reorder each 8 weights for fast dequantization
-    # [0, 1, 2, 3, 4, 5, 6, 7] => [0, 2, 4, 6, 1, 3, 5, 7]
     Packed_Kernel = Packed_Kernel.reshape(N, K // 32, 4, 8)
     Packed_Kernel = Packed_Kernel.reshape(N, K // 32, 4, 4, 2).transpose(0, 1, 2, 4, 3)
     Packed_Kernel = Packed_Kernel.reshape(N, K)
 
-    # interleaving every four rows
     Packed_Kernel = Packed_Kernel.reshape(
         N // interleave, interleave, K // kstride, kstride
     )
-    # N // 4, K // 64, 4, 64
     Packed_Kernel = Packed_Kernel.transpose(0, 2, 1, 3)
     Packed_Kernel = Packed_Kernel.reshape(
         N // interleave, K // kstride, kstride, interleave
     )
-    # Packing -> (N // 4, K // 64, 64)
     Packed_Kernel = (
         Packed_Kernel[..., 0]
         | (Packed_Kernel[..., 1] << 4)
         | (Packed_Kernel[..., 2] << 8)
         | (Packed_Kernel[..., 3] << 12)
     )
-    # reshape to (N // 4, K), FP16 format
     Packed_Kernel = Packed_Kernel.reshape(N // interleave, K)
     qweight = (
         torch.tensor(Packed_Kernel.astype("int16"))
@@ -76,16 +64,6 @@ def pack_intweight(unpacked_qweight, interleave, kstride):
         .contiguous()
     )
     return qweight
-
-
-class ScaledActivation(nn.Module):
-    def __init__(self, module, scales):
-        super().__init__()
-        self.act = module
-        self.scales = nn.Parameter(scales.data)
-
-    def forward(self, x):
-        return self.act(x) / self.scales.view(1, 1, -1).to(x.device)
 
 
 class WQLinear(nn.Module):
@@ -103,7 +81,6 @@ class WQLinear(nn.Module):
         self.group_size = group_size if group_size != -1 else in_features
         self.split_k_iters = 8
         self.interleave = 4
-        # quick sanity check (make sure aligment)
         assert self.in_features % self.group_size == 0
         assert out_features % (32 // self.w_bit) == 0
         pack_num = 32 // self.w_bit
@@ -158,10 +135,9 @@ class WQLinear(nn.Module):
             linear.bias is not None,
             dtype=linear.weight.data.dtype,
         )
-        if init_only:  # just prepare for loading sd
+        if init_only:
             return awq_linear
 
-        # need scales and zeros info for real quantization
         assert scales is not None and zeros is not None
         scale_zeros = zeros * scales
 
@@ -227,8 +203,6 @@ class WQLinear(nn.Module):
     
 
         out = out + self.bias if self.bias is not None else out
-        # print(out)
-        # assert 0
         return out
 
     def extra_repr(self) -> str:

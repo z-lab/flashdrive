@@ -146,26 +146,6 @@ def wqlinear_to_awq(
     return AWQBuffers(awq_qweight, awq_scales, awq_qzeros, int4_NK, zeros)
 
 
-def dequant_wqlinear(int4_NK, scales, scaled_zeros, group_size):
-    N, K = int4_NK.shape
-    num_groups = K // group_size
-    sc = scales[:num_groups, :N].float()        # (G, N)
-    sz = scaled_zeros[:num_groups, :N].float()  # (G, N)
-    sc_exp = sc.repeat_interleave(group_size, dim=0).t()   # (N, K)
-    sz_exp = sz.repeat_interleave(group_size, dim=0).t()   # (N, K)
-    return int4_NK.float() * sc_exp + sz_exp
-
-
-def dequant_awq(int4_NK, zeros, scales, group_size):
-    N, K = int4_NK.shape
-    num_groups = K // group_size
-    sc = scales[:num_groups, :N].float()
-    zp = zeros[:num_groups, :N].float()
-    sc_exp = sc.repeat_interleave(group_size, dim=0).t()
-    zp_exp = zp.repeat_interleave(group_size, dim=0).t()
-    return (int4_NK.float() - zp_exp) * sc_exp
-
-
 class MarlinW4A8Linear(nn.Module):
     """INT4 weight + per-token INT8 activation linear via vLLM Marlin kernel.
 
@@ -186,9 +166,6 @@ class MarlinW4A8Linear(nn.Module):
         from vllm.scalar_type import scalar_types
         self.quant_type = scalar_types.uint4
 
-        # Placeholder buffers — filled by load_from_awq().
-        # Registering as buffers ensures torch._dynamo / CUDAGraph tracks
-        # their addresses as static, preventing segfaults on graph replay.
         self.register_buffer("qweight", torch.empty(0, dtype=torch.int32))
         self.register_buffer("scales", torch.empty(0, dtype=torch.float16))
         self.register_buffer("qzeros", torch.empty(0, dtype=torch.int32))
@@ -216,18 +193,15 @@ class MarlinW4A8Linear(nn.Module):
         self.g_idx = marlin_make_empty_g_idx(dev)
         self.g_idx_sort_indices = marlin_make_empty_g_idx(dev)
 
-        # repack weights with 8-bit-activation tile layout
         self.qweight = ops.awq_marlin_repack(
             awq_qweight, size_k=K, size_n=N, num_bits=4, is_a_8bit=True,
         )
 
-        # permute scales for Marlin (uses scale_perm_single for 8-bit act)
         marlin_scales = marlin_permute_scales(
             awq_scales, size_k=K, size_n=N,
             group_size=self.group_size, is_a_8bit=True,
         )
 
-        # quantise FP16 scales → INT16 + extract global factor
         num_groups = K // self.group_size
         if num_groups > 1:
             marlin_scales, global_s = marlin_act_int8_process_scales(marlin_scales)
@@ -236,7 +210,6 @@ class MarlinW4A8Linear(nn.Module):
         self.scales = marlin_scales
         self.input_global_scale = global_s
 
-        # convert zero points
         self.qzeros = awq_to_marlin_zero_points(
             awq_qzeros, size_k=num_groups, size_n=N, num_bits=4, is_a_8bit=True,
         )
@@ -250,10 +223,6 @@ class MarlinW4A8Linear(nn.Module):
                               strict, missing_keys, unexpected_keys, error_msgs):
         """Override to allow loading Marlin buffers whose shapes differ from
         the empty(0) placeholders created in __init__."""
-        # Directly assign buffers, bypassing shape checks.
-        # Pop handled keys and temporarily hide the buffer names from
-        # self._buffers so that super()'s default logic doesn't re-check
-        # them and report false missing keys.
         handled = {}
         for name in list(self._buffers.keys()):
             key = prefix + name
@@ -262,12 +231,10 @@ class MarlinW4A8Linear(nn.Module):
                 handled[name] = self._buffers.pop(name)
             elif strict:
                 missing_keys.append(key)
-        # Let nn.Module handle any remaining (e.g. bias)
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata,
             strict, missing_keys, unexpected_keys, error_msgs,
         )
-        # Restore handled buffers
         self._buffers.update(handled)
 
     @torch.no_grad()
@@ -346,8 +313,6 @@ def _sanitise_channel_scales(model):
     """
 
     FP16_MAX = 65504.0
-    # Conservative limit — after scaling, the product with activations
-    # (typically < 100) must stay within fp16 range.
     SAFE_MAX = FP16_MAX / 128.0  # ~512
 
     n_fixed = 0
@@ -399,7 +364,6 @@ def load_paroquant_model(
         logger.warning(f"Unexpected keys ({len(unexpected)}): {unexpected[:20]}")
     del paro_sd
 
-    # Diagnostic: check for zero scales (indicates weights not loaded)
     n_zero_scales = 0
     for name, param in model.named_parameters():
         if "scales" in name and param.numel() > 0:
@@ -457,7 +421,6 @@ def save_paroquant_pretrained(model: nn.Module, save_path: str) -> None:
     save_path = str(save_path)
     model.save_pretrained(save_path)
 
-    # Write a small marker so load knows this is W4A8 Marlin format
     meta = {
         "format": "paroquant_marlin_w4a8",
         "num_quantized_layers": sum(
@@ -482,16 +445,6 @@ def load_paroquant_pretrained(
     Reconstructs the exact module tree (RotateLinearInt4 + MarlinW4A8Linear
     for VLM, unfused nn.Linear for expert), then fills in weights from the
     saved safetensors via ``load_state_dict``.
-
-    Args:
-        save_path: Directory written by ``save_w4a8_pretrained``.
-        base_model_path: Path to the original AlpamayoR1 pretrained model.
-            Only the *architecture* (config + module layout) is used;
-            the base weights are discarded and replaced by the saved W4A8
-            weights.
-        mode: ``"streaming"`` or ``"non-streaming"``.
-        device: Target device.
-        dtype: Model dtype (default bfloat16).
     """
     from pathlib import Path
 
@@ -517,7 +470,6 @@ def load_paroquant_pretrained(
 
     save_dir = Path(save_path)
     if not save_dir.is_dir():
-        # save_path is a HuggingFace Hub repo ID — download to local cache
         from huggingface_hub import snapshot_download
         save_dir = Path(snapshot_download(save_path))
     safetensor_files = sorted(save_dir.glob("model*.safetensors"))
@@ -532,7 +484,6 @@ def load_paroquant_pretrained(
 
     missing, unexpected = model.load_state_dict(sd, strict=False)
     if missing:
-        # Filter out expected missing (e.g. visual model internals)
         quant_missing = [k for k in missing if "qlinear" in k or "rotation" in k]
         if quant_missing:
             logger.warning(f"Missing quantization keys ({len(quant_missing)}): {quant_missing[:5]}")

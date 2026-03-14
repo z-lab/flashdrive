@@ -316,7 +316,7 @@ def flashdrive_inference(args, model, processor):
         else:
             minADE, _ = run_non_streaming_inference(args, model, model_inputs, _logging=True)
             minADE_list.append(minADE)
-        logger.info(f"Step {i+1}/{len(all_inputs)} completed")
+        logger.info(f"Step {i+1+warmup_steps}/{len(all_inputs)} completed")
     logger.info(f"Average MinADE: {np.mean(minADE_list)}")
 
 

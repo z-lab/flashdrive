@@ -19,6 +19,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.cache_utils import Cache
 from .utils import build_target_layer_ids, extract_context_feature, sample
 
+
 def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
@@ -26,6 +27,7 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     q_embed = (q * cos[..., -q_len:, :]) + (rotate_half(q) * sin[..., -q_len:, :])
     k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
+
 
 class Qwen3DFlashAttention(nn.Module):
     """Multi-headed attention from 'Attention Is All You Need' paper"""
@@ -144,6 +146,7 @@ class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
         hidden_states = residual + hidden_states
         return hidden_states
 
+
 class DFlashDraftModel(Qwen3PreTrainedModel):
     config_class = Qwen3Config
     _no_split_modules = ["Qwen3DFlashDecoderLayer"]
@@ -153,7 +156,6 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         self.layers = nn.ModuleList(
             [Qwen3DFlashDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
-        # Use target_layer_ids from config if present, otherwise compute
         if hasattr(config, 'target_layer_ids') and config.target_layer_ids is not None:
             self.target_layer_ids = config.target_layer_ids
         else:
@@ -217,7 +219,6 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         past_key_values_target = DynamicCache()
         past_key_values_draft = DynamicCache()
 
-        # Prefill stage
         output = target(
             input_ids,
             position_ids=position_ids[:, :num_input_tokens],
@@ -231,7 +232,6 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         output_ids[:, num_input_tokens:num_input_tokens+1] = sample(output.logits, temperature)
         target_hidden = extract_context_feature(output.hidden_states, self.target_layer_ids)
 
-        # Decode stage
         acceptance_lengths = []
         start = input_ids.shape[1]
         while start < max_length:
