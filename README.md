@@ -12,7 +12,20 @@
 
 ## Quick Start
 
-### Installation
+### Install with uv
+
+```bash
+uv venv --python 3.12
+source .venv/bin/activate
+
+uv sync
+uv pip install flash-attn --no-build-isolation
+
+cd kernels
+uv pip install --no-build-isolation .
+```
+
+### Install with conda + pip
 
 ```bash
 conda create -n flashdrive python=3.12
