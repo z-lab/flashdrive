@@ -23,6 +23,7 @@ import hydra.utils as hyu
 import torch
 from transformers import (
     AutoProcessor,
+    LogitsProcessor,
     PretrainedConfig,
     PreTrainedModel,
     Qwen3VLConfig,
@@ -443,3 +444,34 @@ class ReasoningVLA(PreTrainedModel, TrajectoryFusionMixin):
         """Delegate weight tying to the nested VLM model."""
         if hasattr(self.vlm, "tie_weights"):
             self.vlm.tie_weights()
+
+
+class ExpertLogitsProcessor(LogitsProcessor):
+    """Masks out the logits for discrete trajectory tokens."""
+
+    def __init__(self, traj_token_offset: int, traj_vocab_size: int):
+        """Initialize the ExpertLogitsProcessor.
+
+        Args:
+            traj_token_offset: The offset of the trajectory tokens.
+            traj_vocab_size: The vocabulary size of the trajectory tokens.
+        """
+        super().__init__()
+        self.traj_token_offset = traj_token_offset
+        self.traj_vocab_size = traj_vocab_size
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+        """Call the ExpertLogitsProcessor to mask out the logits for discrete trajectory tokens.
+
+        The discrete trajectory tokens are not used for the expert model thus masking them out for
+        better CoC generation.
+
+        Args:
+            input_ids: The input IDs.
+            scores: The scores.
+
+        Returns:
+            torch.FloatTensor: The modified scores tensor with trajectory tokens masked out (set to -inf).
+        """
+        scores[:, self.traj_token_offset : self.traj_token_offset + self.traj_vocab_size] = float('-inf')
+        return scores

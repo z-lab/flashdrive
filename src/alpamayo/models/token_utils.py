@@ -16,7 +16,7 @@
 import logging
 
 import torch
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, StoppingCriteria
 
 logger = logging.getLogger(__name__)
 
@@ -183,3 +183,43 @@ def replace_padding_after_eos(
     # Apply padding inplace
     token_ids[mask_after] = pad_token_id
     return token_ids
+
+
+class StopAfterEOS(StoppingCriteria):
+    """Stopping criteria that stops the generation after one more token is generated
+    after the first EOS token is generated.
+    """
+
+    def __init__(self, eos_token_id: int):
+        """Args:
+        eos_token_id (int): The EOS token ID.
+        """
+        self.eos_token_id = eos_token_id
+        self.eos_found = None
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, **kwargs) -> bool:
+        """Call the stopping criteria.
+
+        Args:
+            input_ids (torch.LongTensor): The input IDs of shape [B, L].
+            scores (torch.FloatTensor): The scores of shape [B, L, vocab_size].
+
+        Returns:
+            bool: Whether to stop the generation.
+        """
+        batch_size = input_ids.shape[0]
+
+        # Initialize tracking on first call
+        if self.eos_found is None:
+            self.eos_found = torch.zeros(batch_size, dtype=torch.bool, device=input_ids.device)
+
+        if self.eos_found.all():
+            return True
+
+        # Check which sequences have EOS in the last generated token
+        last_tokens = input_ids[:, -1]
+        current_has_eos = last_tokens == self.eos_token_id
+
+        # Update which sequences just found EOS
+        self.eos_found = self.eos_found | current_has_eos
+        return False

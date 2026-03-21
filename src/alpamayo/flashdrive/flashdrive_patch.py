@@ -13,111 +13,57 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import copy
+"""FlashDrive optimizations as an optional mixin/patch for ReasoningVLA models.
+
+Usage:
+    from alpamayo.models.alpamayo_r1 import AlpamayoR1
+    from alpamayo.flashdrive import apply_flashdrive
+
+    model = AlpamayoR1.from_pretrained(...)
+    model = apply_flashdrive(model)
+    model.sample_trajectories_from_flashdrive(data, streaming=True)
+"""
+
 import logging
 from typing import Any
 
 import einops
-import hydra.utils as hyu
 import numpy as np
 import torch
-from transformers import AutoConfig, AutoModel
-from alpamayo_r1.flashdrive.system import StaticCache
 from transformers.generation.logits_process import (
-    LogitsProcessor,
     LogitsProcessorList,
     TemperatureLogitsWarper,
     TopKLogitsWarper,
     TopPLogitsWarper,
 )
 
-from alpamayo_r1.action_space import ActionSpace
-from alpamayo_r1.models.base_model import ReasoningVLA
-from alpamayo_r1.config import AlpamayoR1Config
-from alpamayo_r1.diffusion.base import BaseDiffusion
-from alpamayo_r1.flashdrive.system import patch_for_torch_compile
-from alpamayo_r1.flashdrive.token_utils import (
-    extract_text_tokens,
-    replace_padding_after_eos,
-    to_special_token,
-)
-from alpamayo_r1.flashdrive.streaming import create_streaming_attention_mask_sdpa
-from alpamayo_r1.flashdrive.dflash import (
+from alpamayo.flashdrive.system import StaticCache, patch_for_torch_compile
+from alpamayo.flashdrive.streaming import create_streaming_attention_mask_sdpa
+from alpamayo.flashdrive.dflash import (
     build_target_layer_ids,
     sample_tokens,
     _TrajectoryTokenMask,
     GenerationStats,
 )
+from alpamayo.models.token_utils import (
+    extract_text_tokens,
+    replace_padding_after_eos,
+    to_special_token,
+)
+from alpamayo.models.base_model import ExpertLogitsProcessor
 
 logger = logging.getLogger(__name__)
-if not logging.getLogger().handlers:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    )
-logger.setLevel(logging.INFO)
 
 
-class ExpertLogitsProcessor(LogitsProcessor):
+class FlashDriveMixin:
+    """Mixin adding FlashDrive optimizations to any ReasoningVLA model."""
 
-    def __init__(self, traj_token_offset: int, traj_vocab_size: int):
-        super().__init__()
-        self.traj_token_offset = traj_token_offset
-        self.traj_vocab_size = traj_vocab_size
-
-    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
-        scores[:, self.traj_token_offset : self.traj_token_offset + self.traj_vocab_size] = float("-inf")
-        return scores
-
-
-class FlashDriveAlpamayoR1(ReasoningVLA):
-
-    config_class: type[AlpamayoR1Config] = AlpamayoR1Config
-    base_model_prefix = "vlm"
-
-    def __init__(
+    def _init_flashdrive_state(
         self,
-        config: AlpamayoR1Config,
-        pretrained_modules: dict[str, torch.nn.Module] | None = None,
-        original_vocab_size: int | None = None,
+        num_views: int = 4,
+        num_frames_per_view: int = 4,
+        num_image_tokens_per_frame: int = 180,
     ):
-        super().__init__(config, pretrained_modules, original_vocab_size, print_param_count=False)
-
-        expert_config = copy.deepcopy(self.vlm.config.text_config)
-        if config.expert_cfg is not None:
-            for key, value in config.expert_cfg.items():
-                setattr(expert_config, key, value)
-        self.expert = AutoModel.from_config(expert_config)
-
-        self.action_space: ActionSpace = hyu.instantiate(config.action_space_cfg)
-        self.diffusion: BaseDiffusion = hyu.instantiate(
-            config.diffusion_cfg,
-            x_dims=self.action_space.get_action_space_dims(),
-        )
-
-        self.action_in_proj = hyu.instantiate(
-            config.action_in_proj_cfg,
-            in_dims=self.action_space.get_action_space_dims(),
-            out_dim=expert_config.hidden_size,
-        )
-        self.action_out_proj = hyu.instantiate(
-            config.action_out_proj_cfg,
-            in_features=expert_config.hidden_size,
-            out_features=self.action_space.get_action_space_dims()[-1],
-        )
-
-        expert_dtype = self.expert.dtype
-        if self.config.keep_same_dtype:
-            self.diffusion = self.diffusion.to(dtype=expert_dtype)
-            self.action_in_proj = self.action_in_proj.to(dtype=expert_dtype)
-            self.action_out_proj = self.action_out_proj.to(dtype=expert_dtype)
-
-        self.post_init()
-
-        self.num_views = 4
-        self.num_frames_per_view = 4
-        self.num_image_tokens_per_frame = 180
-
         self._past_key_values = None
         self._cached_position_ids = None
         self._cached_attention_mask = None
@@ -126,21 +72,12 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
         self.vision_start_end_ids_ranges = None
         self.traj_and_text_ids_range = None
         self.is_first_prefill = True
-
         self._torch_compile = "max-autotune"
+        self.num_views = num_views
+        self.num_frames_per_view = num_frames_per_view
+        self.num_image_tokens_per_frame = num_image_tokens_per_frame
 
-    def setup_patch_for_torch_compile(
-        self,
-        torch_compile: str,
-        mode: str, 
-        fuse_qkv: bool = True, 
-        fuse_gate_up: bool = True,
-    ):
-        self._torch_compile = torch_compile
-        if not hasattr(self, "_patched_for_compile"):
-            patch_for_torch_compile(self, mode=mode, fuse_qkv=fuse_qkv, fuse_gate_up=fuse_gate_up)
-            self._patched_for_compile = True
-
+    # -- Properties ----------------------------------------------------------
 
     @property
     def traj_start_token_id(self) -> int:
@@ -153,7 +90,6 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
     @property
     def num_action_tokens(self) -> int:
         return self.action_space.get_action_space_dims()[0]
-    
 
     def setup_dflash(
         self,
@@ -205,6 +141,7 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
         self._dflash_language_model = self.vlm.model.language_model
         self._dflash_refs_initialized = True
 
+    # -- Streaming helpers ---------------------------------------------------
 
     def _retrieve_streaming_related_inputs(self, input_ids):
         vision_start_end_ids_ranges = [[] for _ in range(self.num_views)]
@@ -279,12 +216,15 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
             dtype=dtype,
         )
 
+    # -- Cache ---------------------------------------------------------------
+
     def _crop_static_cache(self, valid_length: int):
         for layer in self._past_key_values.layers:
             if layer.is_initialized:
                 layer.keys[:, :, valid_length:, :].zero_()
                 layer.values[:, :, valid_length:, :].zero_()
 
+    # -- Compiled kernels ----------------------------------------------------
 
     def _encode(
         self,
@@ -373,7 +313,7 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
 
         torch.compiler.cudagraph_mark_step_begin()
         return self._compiled_prefill_fn()
-    
+
     def _dflash_prefill(
         self,
         inputs_embeds: torch.Tensor,
@@ -557,7 +497,8 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
 
         torch.compiler.cudagraph_mark_step_begin()
         return getattr(self, compiled_attr)()
-    
+
+    # -- DFlash compiled kernels ---------------------------------------------
 
     def _dflash_verify(
         self,
@@ -706,6 +647,7 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
         torch.compiler.cudagraph_mark_step_begin()
         getattr(self, compiled_attr)()
 
+    # -- Utility methods -----------------------------------------------------
 
     def _build_logits_processor(
         self,
@@ -741,183 +683,7 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
             output_ids.shape[1] - 1,
         )
 
-
-    def _dflash_extract_initial_hidden(
-        self,
-        first_token_logits: torch.Tensor,
-        output_ids: torch.Tensor,
-        num_input_tokens: int,
-        rope_deltas: torch.Tensor | None,
-        device: torch.device,
-        temperature: float = 0.0,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        first_token = sample_tokens(
-            first_token_logits, temperature, self._dflash_logits_processor
-        )
-        output_ids[:, num_input_tokens : num_input_tokens + 1] = first_token
-
-        last_token_id = output_ids[:, num_input_tokens : num_input_tokens + 1]
-        last_pos = num_input_tokens
-        if self._cached_position_ids is not None:
-            position_ids_for_hidden = self._cached_position_ids
-        else:
-            if rope_deltas is not None:
-                position_ids_for_hidden = (
-                    torch.tensor([[last_pos]], device=device)
-                    + rope_deltas.to(dtype=torch.long, device=device)
-                ).unsqueeze(0).expand(3, -1, -1)
-            else:
-                position_ids_for_hidden = torch.tensor([[last_pos]], device=device).unsqueeze(0).expand(3, -1, -1)
-        last_cache_position = torch.tensor([last_pos], device=device)
-
-        lm_output = self._dflash_language_model(
-            input_ids=last_token_id,
-            position_ids=position_ids_for_hidden,
-            past_key_values=self._past_key_values,
-            cache_position=last_cache_position,
-            use_cache=True,
-        )
-        full_hidden = torch.cat(lm_output.hidden_states, dim=-1)
-        target_hidden = full_hidden[:, -1:, :]  # (1, 1, context_dim)
-
-        self._crop_static_cache(num_input_tokens)
-
-        return output_ids, target_hidden
-
-    def _dflash_decode_loop(
-        self,
-        output_ids: torch.Tensor,
-        num_input_tokens: int,
-        cur_seq_len: int,
-        target_hidden: torch.Tensor,
-        rope_deltas: torch.Tensor | None,
-        max_new_tokens: int,
-        temperature: float = 0.0,
-        stop_token_ids: list[int] | None = None,
-        full_position_ids: torch.Tensor | None = None,
-        mode: str = "streaming",
-    ):
-        device = output_ids.device
-        bsz = output_ids.shape[0]
-        block_size = self._dflash_block_size
-        max_length = num_input_tokens + max_new_tokens
-        stats = GenerationStats(block_size=block_size)
-
-        reset_position_ids = torch.arange(
-            0, 1 + block_size, device=device
-        ).unsqueeze(0).expand(bsz, -1)
-        base_block_positions = torch.arange(0, block_size, device=device, dtype=torch.long)
-        if rope_deltas is not None:
-            rope_deltas_long = rope_deltas.to(dtype=torch.long, device=device)
-
-        start = num_input_tokens  # First known token is at output_ids[:, num_input_tokens]
-        current_seq_len = cur_seq_len
-
-        while start < max_length:
-            block_output_ids = output_ids[:, start : start + block_size].clone()
-
-            block_positions = base_block_positions + start
-            if rope_deltas is not None:
-                block_position_ids = (
-                    block_positions.view(1, 1, -1).expand(3, bsz, -1)
-                    + rope_deltas_long.unsqueeze(-1)
-                )
-            else:
-                block_position_ids = block_positions.unsqueeze(0).expand(3, bsz, -1)
-
-            current_context = target_hidden[:, -1:, :]
-            _draft_hidden, draft_logits = self._dflash_draft(
-                block_output_ids, current_context, reset_position_ids,
-            )
-
-            block_output_ids[:, 1:] = sample_tokens(
-                draft_logits, temperature, self._dflash_logits_processor
-            )
-
-            verify_cache_position = torch.arange(
-                current_seq_len, current_seq_len + block_size, device=device
-            )
-            verify_position_ids = full_position_ids if full_position_ids is not None else block_position_ids
-            verify_logits, verify_context = self._dflash_verify(
-                block_output_ids,
-                verify_position_ids,
-                verify_cache_position,
-                mode=mode,
-            )
-
-            posterior = sample_tokens(
-                verify_logits, temperature, self._dflash_logits_processor
-            )
-
-            matches = block_output_ids[:, 1:] == posterior[:, :-1]
-            acceptance_length = matches.cumprod(dim=1).sum(dim=1)[0].item()
-
-            output_ids[:, start : start + acceptance_length + 1] = block_output_ids[
-                :, : acceptance_length + 1
-            ]
-            output_ids[:, start + acceptance_length + 1] = posterior[:, acceptance_length]
-
-            hit_stop = False
-            stop_position = None
-            tokens_to_advance = acceptance_length + 1
-            period_token_id = 13  # "." token triggers stop heuristic
-
-            if stop_token_ids is not None:
-                accepted_tokens = output_ids[0, start : start + acceptance_length + 2]
-                stop_token = stop_token_ids[0]
-
-                is_stop = (accepted_tokens == stop_token)
-                if is_stop.any():
-                    stop_position = is_stop.nonzero(as_tuple=True)[0][0].item()
-                    hit_stop = True
-                    tokens_to_advance = stop_position
-                    if stop_position < acceptance_length + 1:
-                        output_ids[:, start + stop_position + 1 :] = self._dflash_mask_token_id
-                elif posterior[0, acceptance_length].item() == period_token_id:
-                    hit_stop = True
-                    stop_position = acceptance_length + 1
-
-            start += tokens_to_advance
-
-            if hit_stop and stop_position is not None:
-                stats.acceptance_lengths.append(stop_position)
-                draft_matched = min(stop_position - 1, block_size - 1)
-                stats.draft_matches.append(draft_matched)
-                stats.tokens_verified.append(draft_matched)
-                stats.hit_stop.append(True)
-            else:
-                stats.acceptance_lengths.append(acceptance_length + 1)
-                stats.draft_matches.append(acceptance_length)
-                stats.tokens_verified.append(block_size - 1)
-                stats.hit_stop.append(False)
-            stats.drafting_iterations += 1
-            stats.total_iterations += 1
-
-            if hit_stop:
-                current_seq_len += min(stop_position + 1, block_size)
-                self._crop_static_cache(current_seq_len)
-                break
-
-            current_seq_len += acceptance_length + 1
-            if acceptance_length < block_size - 1:
-                self._crop_static_cache(current_seq_len)
-
-            target_hidden = verify_context[:, acceptance_length : acceptance_length + 1, :]
-
-        output_ids = output_ids[:, :max_length]
-        mask = output_ids[0] != self._dflash_mask_token_id
-        output_ids = output_ids[:, mask]
-
-        if stop_token_ids is not None:
-            stop_token_ids_tensor = torch.tensor(stop_token_ids, device=device)
-            generated_tokens = output_ids[0, num_input_tokens:]
-            stop_indices = torch.isin(generated_tokens, stop_token_ids_tensor).nonzero(as_tuple=True)[0]
-            if stop_indices.numel() > 0:
-                output_ids = output_ids[:, : num_input_tokens + stop_indices[0] + 1]
-
-        stats.total_tokens = output_ids.shape[1] - num_input_tokens
-        return output_ids, start, stats, current_seq_len
-    
+    # -- DFlash decode helpers -----------------------------------------------
 
     def _dflash_extract_initial_hidden(
         self,
@@ -1095,6 +861,7 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
         stats.total_tokens = output_ids.shape[1] - num_input_tokens
         return output_ids, start, stats, current_seq_len
 
+    # -- First prefill -------------------------------------------------------
 
     def _first_prefill(
         self,
@@ -1119,7 +886,7 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
             last_pos = position_ids[:, :, -1:]
             padding_pos = last_pos + torch.arange(1, padding_length + 1, device=device)
             position_ids = torch.cat([position_ids, padding_pos], dim=-1)
-        
+
         vision_start_end_ids_ranges, traj_and_text_ids_range = self._retrieve_streaming_related_inputs(input_ids[:1])
         cache_position = self._create_cache_position().to(device)
 
@@ -1143,14 +910,16 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
 
         if hasattr(self.vlm.model.visual, "_cached_pos_embeds"):
             delattr(self.vlm.model.visual, "_cached_pos_embeds")
-        
+
         for block in self.vlm.model.visual.blocks:
             if hasattr(block.attn, "_num_chunks"):
                 delattr(block.attn, "_num_chunks")
-        
+
         if hasattr(self.vlm.model.language_model, "_cached_deepstack_indices"):
             delattr(self.vlm.model.language_model, "_cached_deepstack_indices")
-    
+
+    # -- Pipeline rollout methods --------------------------------------------
+
     @torch.inference_mode()
     def _streaming_rollout(
         self,
@@ -1165,7 +934,6 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
         diffusion_kwargs: dict[str, Any] | None,
         fuse_qkv: bool = False,
         fuse_gate_up: bool = False,
-        sparsity_ratio: float = 0.5,
         **kwargs: Any,
     ):
         self._torch_compile = torch_compile
@@ -1330,7 +1098,7 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
                 )
             return pred_xyz, pred_rot, extra
         return pred_xyz, pred_rot
-    
+
     @torch.inference_mode()
     def _non_streaming_rollout(
         self,
@@ -1345,7 +1113,6 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
         diffusion_kwargs: dict[str, Any] | None,
         fuse_qkv: bool = False,
         fuse_gate_up: bool = False,
-        sparsity_ratio: float = 0.5,
         **kwargs: Any,
     ):
         self._torch_compile = torch_compile
@@ -1355,7 +1122,6 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
 
         tokenized = data["tokenized_data"]
         input_ids = tokenized["input_ids"]
-        attention_mask = tokenized["attention_mask"]
         pixel_values = tokenized["pixel_values"]
         image_grid_thw = tokenized["image_grid_thw"]
         ego_history_xyz = data["ego_history_xyz"]
@@ -1488,16 +1254,10 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
     def _dflash_streaming_rollout(
         self,
         data: dict[str, Any],
-        torch_compile: str,
-        top_p: float,
-        top_k: int | None,
-        temperature: float,
         max_new_tokens: int,
         num_traj_samples: int,
         num_traj_sets: int,
         diffusion_kwargs: dict[str, Any] | None,
-        fuse_qkv: bool = False,
-        fuse_gate_up: bool = False,
         **kwargs: Any,
     ):
         self._ensure_dflash_refs()
@@ -1675,16 +1435,10 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
     def _dflash_non_streaming_rollout(
         self,
         data: dict[str, Any],
-        torch_compile: str,
-        top_p: float,
-        top_k: int | None,
-        temperature: float,
         max_new_tokens: int,
         num_traj_samples: int,
         num_traj_sets: int,
         diffusion_kwargs: dict[str, Any] | None,
-        fuse_qkv: bool = False,
-        fuse_gate_up: bool = False,
         **kwargs: Any,
     ):
 
@@ -1828,7 +1582,6 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
             pred_rot, "(b ns nj) ... -> b ns nj ...", ns=num_traj_sets, nj=num_traj_samples
         )
 
-
         if kwargs.get("return_extra", False):
             extra = extract_text_tokens(self.tokenizer, output_ids)
             for key in extra:
@@ -1838,6 +1591,7 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
             return pred_xyz, pred_rot, extra
         return pred_xyz, pred_rot
 
+    # -- Entry point ---------------------------------------------------------
 
     def sample_trajectories_from_flashdrive(
         self,
@@ -1875,16 +1629,10 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
             else:
                 return self._dflash_streaming_rollout(
                     data=data,
-                    torch_compile=torch_compile,
-                    top_p=top_p,
-                    top_k=top_k,
                     max_new_tokens=max_new_tokens,
-                    temperature=temperature,
                     num_traj_samples=num_traj_samples,
                     num_traj_sets=num_traj_sets,
                     diffusion_kwargs=diffusion_kwargs,
-                    fuse_qkv=fuse_qkv,
-                    fuse_gate_up=fuse_gate_up,
                     **kwargs,
                 )
         else:
@@ -1906,19 +1654,32 @@ class FlashDriveAlpamayoR1(ReasoningVLA):
             else:
                 return self._dflash_non_streaming_rollout(
                     data=data,
-                    torch_compile=torch_compile,
-                    top_p=top_p,
-                    top_k=top_k,
                     max_new_tokens=max_new_tokens,
-                    temperature=temperature,
                     num_traj_samples=num_traj_samples,
                     num_traj_sets=num_traj_sets,
                     diffusion_kwargs=diffusion_kwargs,
-                    fuse_qkv=fuse_qkv,
-                    fuse_gate_up=fuse_gate_up,
                     **kwargs,
                 )
 
 
-AutoConfig.register("alpamayo_r1", AlpamayoR1Config)
-AutoModel.register(AlpamayoR1Config, FlashDriveAlpamayoR1)
+def apply_flashdrive(model, *, num_views=4, num_frames_per_view=4, num_image_tokens_per_frame=180):
+    """Apply FlashDrive optimizations to any ReasoningVLA model.
+
+    Usage:
+        model = AlpamayoR1.from_pretrained(...)
+        model = apply_flashdrive(model)
+        model.sample_trajectories_from_flashdrive(data, streaming=True)
+    """
+    original_cls = model.__class__
+    patched_cls = type(
+        f"FlashDrive{original_cls.__name__}",
+        (FlashDriveMixin, original_cls),
+        {},
+    )
+    model.__class__ = patched_cls
+    model._init_flashdrive_state(
+        num_views=num_views,
+        num_frames_per_view=num_frames_per_view,
+        num_image_tokens_per_frame=num_image_tokens_per_frame,
+    )
+    return model

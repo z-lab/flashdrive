@@ -16,15 +16,15 @@
 import logging
 
 import torch
-from alpamayo_r1.action_space.action_space import ActionSpace
-from alpamayo_r1.action_space.utils import (
+from alpamayo.action_space.action_space import ActionSpace
+from alpamayo.action_space.utils import (
     dxy_theta_to_v,
     dxy_theta_to_v_without_v0,
     solve_xs_eq_y,
     theta_smooth,
     unwrap_angle,
 )
-from alpamayo_r1.geometry.rotation import (
+from alpamayo.geometry.rotation import (
     rot_2d_to_3d,
     rotation_matrix_torch,
     so3_to_yaw_torch,

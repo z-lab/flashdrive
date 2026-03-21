@@ -23,12 +23,13 @@ import logging
 import torch
 import time
 import numpy as np
-from alpamayo_r1.models.alpamayo_r1 import FlashDriveAlpamayoR1
-from alpamayo_r1.load_physical_aiavdataset import load_physical_aiavdataset
-from alpamayo_r1 import helper
-from alpamayo_r1.flashdrive.dflash import setup_dflash_for_model
-from alpamayo_r1.flashdrive.quantization import load_paroquant_pretrained
-from alpamayo_r1.flashdrive.system import fuse_expert_projections
+from alpamayo.models.alpamayo_r1 import Alpamayo1
+from alpamayo.flashdrive import apply_flashdrive
+from alpamayo.load_physical_aiavdataset import load_physical_aiavdataset
+from alpamayo import helper
+from alpamayo.flashdrive.dflash import setup_dflash_for_model
+from alpamayo.flashdrive.quantization import load_paroquant_pretrained
+from alpamayo.flashdrive.system import fuse_expert_projections
 
 logging.basicConfig(
     level=logging.INFO,
@@ -345,7 +346,8 @@ if __name__ == "__main__":
     
     args = parser.parse_args()
     if args.disable_w4a8:
-        model = FlashDriveAlpamayoR1.from_pretrained(args.model_path, dtype=torch.bfloat16)
+        model = Alpamayo1.from_pretrained(args.model_path, dtype=torch.bfloat16)
+        model = apply_flashdrive(model)
         model = model.to(args.device)
         model.eval()
         processor = helper.get_processor(model.tokenizer)
