@@ -38,7 +38,7 @@ from transformers.generation.logits_process import (
 )
 
 from alpamayo.flashdrive.system import StaticCache, patch_for_torch_compile
-from alpamayo.flashdrive.streaming import create_streaming_attention_mask_sdpa
+from alpamayo.flashdrive.streaming import create_streaming_attention_mask_sdpa_v1, create_streaming_attention_mask_sdpa_v1p5
 from alpamayo.flashdrive.dflash import (
     build_target_layer_ids,
     sample_tokens,
@@ -51,6 +51,7 @@ from alpamayo.models.token_utils import (
     to_special_token,
 )
 from alpamayo.models.base_model import ExpertLogitsProcessor
+from alpamayo.models.alpamayo1 import Alpamayo1, Alpamayo1_5
 
 logger = logging.getLogger(__name__)
 
@@ -60,16 +61,19 @@ class FlashDriveMixin:
 
     def _init_flashdrive_state(
         self,
+        model_version: str = "v1",
         num_views: int = 4,
         num_frames_per_view: int = 4,
         num_image_tokens_per_frame: int = 180,
     ):
+        self.model_version = model_version
         self._past_key_values = None
         self._cached_position_ids = None
         self._cached_attention_mask = None
         self._cached_streaming_attention_mask = None
         self._cached_rope_deltas = None
         self.vision_start_end_ids_ranges = None
+        self.image_token_ids_ranges = None
         self.traj_and_text_ids_range = None
         self.is_first_prefill = True
         self._torch_compile = "max-autotune"
@@ -77,7 +81,7 @@ class FlashDriveMixin:
         self.num_frames_per_view = num_frames_per_view
         self.num_image_tokens_per_frame = num_image_tokens_per_frame
 
-    # -- Properties ----------------------------------------------------------
+    # =========================== Properties ===========================
 
     @property
     def traj_start_token_id(self) -> int:
@@ -90,16 +94,19 @@ class FlashDriveMixin:
     @property
     def num_action_tokens(self) -> int:
         return self.action_space.get_action_space_dims()[0]
-
+    
+    # =========================== Utility Methods ===========================
     def setup_dflash(
         self,
         draft_model: torch.nn.Module,
         target_layer_ids: list[int] | None = None,
         mask_token_id: int | None = None,
         block_size: int = 8,
+        context_len: int = 1,
     ):
         self._draft_model = draft_model
         self._dflash_block_size = getattr(draft_model, "block_size", block_size)
+        self._dflash_context_len = getattr(draft_model, "context_len", context_len)
 
         if target_layer_ids is not None:
             self._dflash_target_layer_ids = target_layer_ids
@@ -141,10 +148,51 @@ class FlashDriveMixin:
         self._dflash_language_model = self.vlm.model.language_model
         self._dflash_refs_initialized = True
 
-    # -- Streaming helpers ---------------------------------------------------
+    def _build_logits_processor(
+        self,
+        temperature: float,
+        top_k: int | None,
+        top_p: float,
+    ) -> LogitsProcessorList:
+        processors = [
+            ExpertLogitsProcessor(
+                traj_token_offset=self.config.traj_token_start_idx,
+                traj_vocab_size=self.config.traj_vocab_size,
+            )
+        ]
+        if temperature > 0 and temperature != 1.0:
+            processors.append(TemperatureLogitsWarper(temperature))
+        if top_k is not None and top_k > 0:
+            processors.append(TopKLogitsWarper(top_k=top_k, min_tokens_to_keep=1))
+        if top_p < 1.0:
+            processors.append(TopPLogitsWarper(top_p=top_p, min_tokens_to_keep=1))
+        return LogitsProcessorList(processors)
+
+    def _find_traj_start_positions(self, output_ids: torch.Tensor) -> torch.Tensor:
+        traj_start_mask = output_ids == self.traj_start_token_id
+        has_traj_start = traj_start_mask.any(dim=1)
+
+        if not has_traj_start.all():
+            missing = (~has_traj_start).nonzero(as_tuple=True)[0].tolist()
+            logger.warning(f"No <traj_future_start> token found in sequences: {missing}")
+
+        return torch.where(
+            has_traj_start,
+            traj_start_mask.int().argmax(dim=1),
+            output_ids.shape[1] - 1,
+        )
 
     def _retrieve_streaming_related_inputs(self, input_ids):
+        """
+        Returns vision and trajectory token ranges for streaming.
+
+        Returns:
+            vision_start_end_ids_ranges: Per-view list of frame ranges [num_views][num_frames_per_view]
+            image_token_ids_ranges: Per-view list of image token ranges
+            traj_and_text_ids_range: (start, end) tuple for trajectory and text tokens
+        """
         vision_start_end_ids_ranges = [[] for _ in range(self.num_views)]
+        image_token_ids_ranges = [[] for _ in range(self.num_views)]
 
         vision_start_token = "<|vision_start|>"
         vision_end_token = "<|vision_end|>"
@@ -162,29 +210,34 @@ class FlashDriveMixin:
         ):
             view_idx = frame_idx // self.num_frames_per_view
             vision_start_end_ids_ranges[view_idx].append((vision_start.item(), vision_end.item() + 1))
+            image_token_ids_ranges[view_idx].append((vision_start.item() + 1, vision_end.item()))
 
         last_vision_end_id = all_vision_end_token_ids[-1]
         traj_and_text_ids_range = (last_vision_end_id.item() + 1, self.prefill_seq_length)
 
-        return vision_start_end_ids_ranges, traj_and_text_ids_range
+        return vision_start_end_ids_ranges, image_token_ids_ranges, traj_and_text_ids_range
 
     def _update_past_key_values(self):
+        """Shift KV cache: move frames 1-3 to positions 0-2."""
         for layer in self._past_key_values.layers:
             key_cache = layer.keys
             value_cache = layer.values
 
             for i in range(self.num_views):
-                new_kv_start = self.vision_start_end_ids_ranges[i][0][0]
-                new_kv_end = self.vision_start_end_ids_ranges[i][-2][1]
-                old_kv_start = self.vision_start_end_ids_ranges[i][1][0]
-                old_kv_end = self.vision_start_end_ids_ranges[i][-1][1]
+                for k in range(self.num_frames_per_view - 1):
+                    dst_start, dst_end = self.image_token_ids_ranges[i][k]
+                    src_start, src_end = self.image_token_ids_ranges[i][k + 1]
+                    dst_start -= 1
+                    dst_end += 1
+                    src_start -= 1
+                    src_end += 1
 
-                key_cache[:, :, new_kv_start:new_kv_end, :].copy_(
-                    key_cache[:, :, old_kv_start:old_kv_end, :].clone()
-                )
-                value_cache[:, :, new_kv_start:new_kv_end, :].copy_(
-                    value_cache[:, :, old_kv_start:old_kv_end, :].clone()
-                )
+                    key_cache[:, :, dst_start:dst_end, :].copy_(
+                        key_cache[:, :, src_start:src_end, :].clone()
+                    )
+                    value_cache[:, :, dst_start:dst_end, :].copy_(
+                        value_cache[:, :, src_start:src_end, :].clone()
+                    )
 
     def _create_cache_position(self) -> torch.Tensor:
         if self.is_first_prefill:
@@ -199,13 +252,30 @@ class FlashDriveMixin:
             )
             return torch.cat(cache_position, dim=0)
 
-    def _get_streaming_attention_mask(
+    def _get_streaming_attention_mask_v1(
         self,
         cache_position: torch.Tensor,
         device: torch.device,
         dtype: torch.dtype = torch.bfloat16,
     ) -> torch.Tensor:
-        return create_streaming_attention_mask_sdpa(
+        return create_streaming_attention_mask_sdpa_v1(
+            batch_size=1,
+            cache_position=cache_position,
+            kv_length=self.max_cache_len,
+            vision_start_end_ids_ranges=self.vision_start_end_ids_ranges,
+            traj_and_text_ids_range=self.traj_and_text_ids_range,
+            valid_length=self.prefill_seq_length,
+            device=device,
+            dtype=dtype,
+        )
+    
+    def _get_streaming_attention_mask_v1p5(
+        self,
+        cache_position: torch.Tensor,
+        device: torch.device,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> torch.Tensor:
+        return create_streaming_attention_mask_sdpa_v1p5(
             batch_size=1,
             cache_position=cache_position,
             kv_length=self.max_cache_len,
@@ -216,15 +286,13 @@ class FlashDriveMixin:
             dtype=dtype,
         )
 
-    # -- Cache ---------------------------------------------------------------
-
     def _crop_static_cache(self, valid_length: int):
         for layer in self._past_key_values.layers:
             if layer.is_initialized:
                 layer.keys[:, :, valid_length:, :].zero_()
                 layer.values[:, :, valid_length:, :].zero_()
 
-    # -- Compiled kernels ----------------------------------------------------
+    # =========================== Compiled Functions ===========================
 
     def _encode(
         self,
@@ -313,66 +381,6 @@ class FlashDriveMixin:
 
         torch.compiler.cudagraph_mark_step_begin()
         return self._compiled_prefill_fn()
-
-    def _dflash_prefill(
-        self,
-        inputs_embeds: torch.Tensor,
-        position_ids: torch.Tensor,
-        cache_position: torch.Tensor,
-        visual_pos_masks: torch.Tensor,
-        deepstack_image_embeds: list[torch.Tensor],
-        streaming_attention_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if not hasattr(self, "_dflash_prefill_fn"):
-            self._dp_inputs_embeds = torch.empty_like(inputs_embeds)
-            self._dp_position_ids = torch.empty_like(position_ids)
-            self._dp_cache_position = torch.empty_like(cache_position)
-            self._dp_visual_pos_masks = torch.empty_like(visual_pos_masks)
-            self._dp_deepstack_embeds = [torch.empty_like(e) for e in deepstack_image_embeds]
-
-            if streaming_attention_mask is not None:
-                self._dp_streaming_attention_mask = torch.empty_like(streaming_attention_mask)
-            else:
-                self._dp_streaming_attention_mask = None
-
-            def dflash_prefill_fn():
-                output = self.vlm.model.language_model(
-                    inputs_embeds=self._dp_inputs_embeds,
-                    position_ids=self._dp_position_ids,
-                    past_key_values=self._past_key_values,
-                    cache_position=self._dp_cache_position,
-                    visual_pos_masks=self._dp_visual_pos_masks,
-                    deepstack_visual_embeds=self._dp_deepstack_embeds,
-                    streaming_attention_mask=self._dp_streaming_attention_mask,
-                    use_cache=True,
-                )
-                logits = self.vlm.lm_head(output.last_hidden_state[:, -1])
-                context = torch.cat(output.hidden_states, dim=-1)[:, -1:, :]
-                return logits, context
-
-            self._dflash_prefill_fn = dflash_prefill_fn
-
-        self._dp_inputs_embeds.copy_(inputs_embeds)
-        self._dp_position_ids.copy_(position_ids)
-        self._dp_cache_position.copy_(cache_position)
-        self._dp_visual_pos_masks.copy_(visual_pos_masks)
-        for buf, emb in zip(self._dp_deepstack_embeds, deepstack_image_embeds):
-            buf.copy_(emb)
-
-        if streaming_attention_mask is not None and self._dp_streaming_attention_mask is not None:
-            self._dp_streaming_attention_mask.copy_(streaming_attention_mask)
-
-        if self._torch_compile is None:
-            return self._dflash_prefill_fn()
-
-        if not hasattr(self, "_compiled_dflash_prefill_fn"):
-            self._dflash_prefill_fn()  # Warmup
-            self._compiled_dflash_prefill_fn = torch.compile(
-                self._dflash_prefill_fn, mode=self._torch_compile, fullgraph=True
-            )
-
-        torch.compiler.cudagraph_mark_step_begin()
-        return self._compiled_dflash_prefill_fn()
 
     def _decode(
         self,
@@ -498,7 +506,66 @@ class FlashDriveMixin:
         torch.compiler.cudagraph_mark_step_begin()
         return getattr(self, compiled_attr)()
 
-    # -- DFlash compiled kernels ---------------------------------------------
+    # =========================== DFlash Compiled Functions ===========================
+    def _dflash_prefill(
+        self,
+        inputs_embeds: torch.Tensor,
+        position_ids: torch.Tensor,
+        cache_position: torch.Tensor,
+        visual_pos_masks: torch.Tensor,
+        deepstack_image_embeds: list[torch.Tensor],
+        streaming_attention_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not hasattr(self, "_dflash_prefill_fn"):
+            self._dp_inputs_embeds = torch.empty_like(inputs_embeds)
+            self._dp_position_ids = torch.empty_like(position_ids)
+            self._dp_cache_position = torch.empty_like(cache_position)
+            self._dp_visual_pos_masks = torch.empty_like(visual_pos_masks)
+            self._dp_deepstack_embeds = [torch.empty_like(e) for e in deepstack_image_embeds]
+
+            if streaming_attention_mask is not None:
+                self._dp_streaming_attention_mask = torch.empty_like(streaming_attention_mask)
+            else:
+                self._dp_streaming_attention_mask = None
+
+            def dflash_prefill_fn():
+                output = self.vlm.model.language_model(
+                    inputs_embeds=self._dp_inputs_embeds,
+                    position_ids=self._dp_position_ids,
+                    past_key_values=self._past_key_values,
+                    cache_position=self._dp_cache_position,
+                    visual_pos_masks=self._dp_visual_pos_masks,
+                    deepstack_visual_embeds=self._dp_deepstack_embeds,
+                    streaming_attention_mask=self._dp_streaming_attention_mask,
+                    use_cache=True,
+                )
+                logits = self.vlm.lm_head(output.last_hidden_state[:, -1])
+                context = torch.cat(output.hidden_states, dim=-1)[:, -self._dflash_context_len:, :]
+                return logits, context
+
+            self._dflash_prefill_fn = dflash_prefill_fn
+
+        self._dp_inputs_embeds.copy_(inputs_embeds)
+        self._dp_position_ids.copy_(position_ids)
+        self._dp_cache_position.copy_(cache_position)
+        self._dp_visual_pos_masks.copy_(visual_pos_masks)
+        for buf, emb in zip(self._dp_deepstack_embeds, deepstack_image_embeds):
+            buf.copy_(emb)
+
+        if streaming_attention_mask is not None and self._dp_streaming_attention_mask is not None:
+            self._dp_streaming_attention_mask.copy_(streaming_attention_mask)
+
+        if self._torch_compile is None:
+            return self._dflash_prefill_fn()
+
+        if not hasattr(self, "_compiled_dflash_prefill_fn"):
+            self._dflash_prefill_fn()  # Warmup
+            self._compiled_dflash_prefill_fn = torch.compile(
+                self._dflash_prefill_fn, mode=self._torch_compile, fullgraph=True
+            )
+
+        torch.compiler.cudagraph_mark_step_begin()
+        return self._compiled_dflash_prefill_fn()
 
     def _dflash_verify(
         self,
@@ -647,85 +714,7 @@ class FlashDriveMixin:
         torch.compiler.cudagraph_mark_step_begin()
         getattr(self, compiled_attr)()
 
-    # -- Utility methods -----------------------------------------------------
-
-    def _build_logits_processor(
-        self,
-        temperature: float,
-        top_k: int | None,
-        top_p: float,
-    ) -> LogitsProcessorList:
-        processors = [
-            ExpertLogitsProcessor(
-                traj_token_offset=self.config.traj_token_start_idx,
-                traj_vocab_size=self.config.traj_vocab_size,
-            )
-        ]
-        if temperature > 0 and temperature != 1.0:
-            processors.append(TemperatureLogitsWarper(temperature))
-        if top_k is not None and top_k > 0:
-            processors.append(TopKLogitsWarper(top_k=top_k, min_tokens_to_keep=1))
-        if top_p < 1.0:
-            processors.append(TopPLogitsWarper(top_p=top_p, min_tokens_to_keep=1))
-        return LogitsProcessorList(processors)
-
-    def _find_traj_start_positions(self, output_ids: torch.Tensor) -> torch.Tensor:
-        traj_start_mask = output_ids == self.traj_start_token_id
-        has_traj_start = traj_start_mask.any(dim=1)
-
-        if not has_traj_start.all():
-            missing = (~has_traj_start).nonzero(as_tuple=True)[0].tolist()
-            logger.warning(f"No <traj_future_start> token found in sequences: {missing}")
-
-        return torch.where(
-            has_traj_start,
-            traj_start_mask.int().argmax(dim=1),
-            output_ids.shape[1] - 1,
-        )
-
-    # -- DFlash decode helpers -----------------------------------------------
-
-    def _dflash_extract_initial_hidden(
-        self,
-        first_token_logits: torch.Tensor,
-        output_ids: torch.Tensor,
-        num_input_tokens: int,
-        rope_deltas: torch.Tensor | None,
-        device: torch.device,
-        temperature: float = 0.0,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        first_token = sample_tokens(
-            first_token_logits, temperature, self._dflash_logits_processor
-        )
-        output_ids[:, num_input_tokens : num_input_tokens + 1] = first_token
-
-        last_token_id = output_ids[:, num_input_tokens : num_input_tokens + 1]
-        last_pos = num_input_tokens
-        if self._cached_position_ids is not None:
-            position_ids_for_hidden = self._cached_position_ids
-        else:
-            if rope_deltas is not None:
-                position_ids_for_hidden = (
-                    torch.tensor([[last_pos]], device=device)
-                    + rope_deltas.to(dtype=torch.long, device=device)
-                ).unsqueeze(0).expand(3, -1, -1)
-            else:
-                position_ids_for_hidden = torch.tensor([[last_pos]], device=device).unsqueeze(0).expand(3, -1, -1)
-        last_cache_position = torch.tensor([last_pos], device=device)
-
-        lm_output = self._dflash_language_model(
-            input_ids=last_token_id,
-            position_ids=position_ids_for_hidden,
-            past_key_values=self._past_key_values,
-            cache_position=last_cache_position,
-            use_cache=True,
-        )
-        full_hidden = torch.cat(lm_output.hidden_states, dim=-1)
-        target_hidden = full_hidden[:, -1:, :]  # (1, 1, context_dim)
-
-        self._crop_static_cache(num_input_tokens)
-
-        return output_ids, target_hidden
+    # =========================== DFlash decode helpers ===========================
 
     def _dflash_decode_loop(
         self,
@@ -743,11 +732,12 @@ class FlashDriveMixin:
         device = output_ids.device
         bsz = output_ids.shape[0]
         block_size = self._dflash_block_size
+        context_len = self._dflash_context_len
         max_length = num_input_tokens + max_new_tokens
         stats = GenerationStats(block_size=block_size)
 
         reset_position_ids = torch.arange(
-            0, 1 + block_size, device=device
+            0, context_len + block_size, device=device
         ).unsqueeze(0).expand(bsz, -1)
         base_block_positions = torch.arange(0, block_size, device=device, dtype=torch.long)
         if rope_deltas is not None:
@@ -755,6 +745,7 @@ class FlashDriveMixin:
 
         start = num_input_tokens  # First known token is at output_ids[:, num_input_tokens]
         current_seq_len = cur_seq_len
+        target_hidden = target_hidden.clone()  # Detach from CUDA graph output
 
         while start < max_length:
             block_output_ids = output_ids[:, start : start + block_size].clone()
@@ -768,9 +759,8 @@ class FlashDriveMixin:
             else:
                 block_position_ids = block_positions.unsqueeze(0).expand(3, bsz, -1)
 
-            current_context = target_hidden[:, -1:, :]
             _draft_hidden, draft_logits = self._dflash_draft(
-                block_output_ids, current_context, reset_position_ids,
+                block_output_ids, target_hidden, reset_position_ids,
             )
 
             block_output_ids[:, 1:] = sample_tokens(
@@ -845,7 +835,13 @@ class FlashDriveMixin:
             if acceptance_length < block_size - 1:
                 self._crop_static_cache(current_seq_len)
 
-            target_hidden = verify_context[:, acceptance_length : acceptance_length + 1, :]
+            n_accepted = acceptance_length + 1
+            accepted_hidden = verify_context[:, :n_accepted, :]
+            target_hidden = torch.cat([
+                target_hidden[:, n_accepted:, :],
+                accepted_hidden,
+            ], dim=1)
+            assert target_hidden.shape[1] == context_len, "Target hidden state should have context_len tokens."
 
         output_ids = output_ids[:, :max_length]
         mask = output_ids[0] != self._dflash_mask_token_id
@@ -861,7 +857,7 @@ class FlashDriveMixin:
         stats.total_tokens = output_ids.shape[1] - num_input_tokens
         return output_ids, start, stats, current_seq_len
 
-    # -- First prefill -------------------------------------------------------
+    # =========================== First prefill ===========================
 
     def _first_prefill(
         self,
@@ -918,7 +914,7 @@ class FlashDriveMixin:
         if hasattr(self.vlm.model.language_model, "_cached_deepstack_indices"):
             delattr(self.vlm.model.language_model, "_cached_deepstack_indices")
 
-    # -- Pipeline rollout methods --------------------------------------------
+    # =========================== Pipeline rollout methods ===========================
 
     @torch.inference_mode()
     def _streaming_rollout(
@@ -964,7 +960,7 @@ class FlashDriveMixin:
             self.prefill_seq_length = input_ids.shape[1]
             self.max_cache_len = self.prefill_seq_length + max_new_tokens + self.num_action_tokens
 
-        if self._past_key_values is None:
+        if not hasattr(self, "_past_key_values") or self._past_key_values is None:
             self._past_key_values = StaticCache(
                 config=self.vlm.config,
                 max_cache_len=self.max_cache_len,
@@ -1000,10 +996,16 @@ class FlashDriveMixin:
         inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
 
         if self._cached_streaming_attention_mask is None:
-            streaming_attention_mask = self._get_streaming_attention_mask(
-                cache_position=cache_position,
-                device=device,
-            )
+            if self.model_version == "v1":
+                streaming_attention_mask = self._get_streaming_attention_mask_v1(
+                    cache_position=cache_position,
+                    device=device,
+                )
+            elif self.model_version == "v1p5":
+                streaming_attention_mask = self._get_streaming_attention_mask_v1p5(
+                    cache_position=cache_position,
+                    device=device,
+                )
             self._cached_streaming_attention_mask = streaming_attention_mask
 
         logits = self._prefill(
@@ -1033,6 +1035,13 @@ class FlashDriveMixin:
 
             unfinished = unfinished & (next_token != self.traj_start_token_id)
             if not unfinished.any():
+                self._decode(
+                    input_ids=next_token.unsqueeze(-1),
+                    position_ids=self._cached_position_ids,
+                    cache_position=torch.tensor([cur_pos], device=device),
+                    mode="streaming",
+                )
+                cur_pos += 1
                 break
 
             logits = self._decode(
@@ -1140,7 +1149,7 @@ class FlashDriveMixin:
         seq_len = input_ids.shape[1]
 
         self.max_cache_len = seq_len + max_new_tokens + self.num_action_tokens
-        if self._past_key_values is None:
+        if not hasattr(self, "_past_key_values") or self._past_key_values is None:
             self._past_key_values = StaticCache(
                 config=self.vlm.config,
                 max_cache_len=self.max_cache_len,
@@ -1184,13 +1193,20 @@ class FlashDriveMixin:
 
             unfinished = unfinished & (next_token != self.traj_start_token_id)
             if not unfinished.any():
+                self._decode(
+                    input_ids=next_token.unsqueeze(-1),
+                    position_ids=self._cached_position_ids,
+                    cache_position=torch.tensor([cur_pos], device=device),
+                    mode="non-streaming",
+                )
+                cur_pos += 1
                 break
 
             logits = self._decode(
                 input_ids=next_token.unsqueeze(-1),
                 position_ids=self._cached_position_ids,
                 cache_position=torch.tensor([cur_pos], device=device),
-                mode="streaming",
+                mode="non-streaming",
             )
             cur_pos += 1
 
@@ -1286,7 +1302,7 @@ class FlashDriveMixin:
             logger.info(f"DFlash Streaming: prefill_seq_length set to {self.prefill_seq_length}")
 
         self.max_cache_len = self.prefill_seq_length + max_new_tokens + block_size + self.num_action_tokens
-        if self._past_key_values is None:
+        if not hasattr(self, "_past_key_values") or self._past_key_values is None:
             self._past_key_values = StaticCache(
                 config=self.vlm.config,
                 max_cache_len=self.max_cache_len,
@@ -1319,10 +1335,16 @@ class FlashDriveMixin:
         cache_position = self._create_cache_position().to(device)
 
         if self._cached_streaming_attention_mask is None:
-            streaming_attention_mask = self._get_streaming_attention_mask(
-                cache_position=cache_position,
-                device=device,
-            )
+            if self.model_version == "v1":
+                streaming_attention_mask = self._get_streaming_attention_mask_v1(
+                    cache_position=cache_position,
+                    device=device,
+                )
+            elif self.model_version == "v1p5":
+                streaming_attention_mask = self._get_streaming_attention_mask_v1p5(
+                    cache_position=cache_position,
+                    device=device,
+                )
             self._cached_streaming_attention_mask = streaming_attention_mask
 
         logits, target_hidden = self._dflash_prefill(
@@ -1345,7 +1367,7 @@ class FlashDriveMixin:
         )
         dflash_output_ids[:, :num_input_tokens] = self.tokenizer.pad_token_id
 
-        first_token_logits = logits.unsqueeze(1)  # (1, 1, vocab)
+        first_token_logits = logits.unsqueeze(1)
         first_token = sample_tokens(first_token_logits, 0.0, self._dflash_logits_processor)
         dflash_output_ids[:, num_input_tokens : num_input_tokens + 1] = first_token
 
@@ -1425,9 +1447,10 @@ class FlashDriveMixin:
         if kwargs.get("return_extra", False):
             extra = extract_text_tokens(self.tokenizer, output_ids)
             for key in extra:
-                extra[key] = np.array(extra[key]).reshape(
-                    [batch_size, num_traj_sets, num_traj_samples]
-                )
+                extra[key] = np.broadcast_to(
+                    np.array(extra[key]).reshape(batch_size, 1, 1),
+                    [batch_size, num_traj_sets, num_traj_samples],
+                ).copy()
             return pred_xyz, pred_rot, extra
         return pred_xyz, pred_rot
 
@@ -1462,7 +1485,7 @@ class FlashDriveMixin:
         seq_len = input_ids.shape[1]
 
         cache_len = seq_len + max_new_tokens + block_size + self.num_action_tokens
-        if not hasattr(self, "_past_key_values"):
+        if not hasattr(self, "_past_key_values") or self._past_key_values is None:
             self._past_key_values = StaticCache(
                 config=self.vlm.config,
                 max_cache_len=cache_len,
@@ -1528,7 +1551,8 @@ class FlashDriveMixin:
             traj_token, traj_position_ids, traj_cache_position, mode="non_streaming",
         )
 
-        output_ids = torch.cat([dflash_output_ids, traj_token], dim=1)
+        generated_tokens = dflash_output_ids[:, seq_len:]
+        output_ids = torch.cat([input_ids, generated_tokens, traj_token], dim=-1)
 
         output_ids = replace_padding_after_eos(
             token_ids=output_ids,
@@ -1585,18 +1609,18 @@ class FlashDriveMixin:
         if kwargs.get("return_extra", False):
             extra = extract_text_tokens(self.tokenizer, output_ids)
             for key in extra:
-                extra[key] = np.array(extra[key]).reshape(
-                    [batch_size, num_traj_sets, num_traj_samples]
-                )
+                extra[key] = np.broadcast_to(
+                    np.array(extra[key]).reshape(batch_size, 1, 1),
+                    [batch_size, num_traj_sets, num_traj_samples],
+                ).copy()
             return pred_xyz, pred_rot, extra
         return pred_xyz, pred_rot
 
-    # -- Entry point ---------------------------------------------------------
+    # =========================== Entry point ===========================
 
     def sample_trajectories_from_flashdrive(
         self,
         data: dict[str, Any],
-        torch_compile: str = "max-autotune",
         streaming: bool = False,
         dflash: bool = False,
         top_p: float = 0.98,
@@ -1608,6 +1632,7 @@ class FlashDriveMixin:
         diffusion_kwargs: dict[str, Any] | None = None,
         fuse_qkv: bool = False,
         fuse_gate_up: bool = False,
+        torch_compile: str = "max-autotune",
         **kwargs: Any,
     ):
         if streaming:
@@ -1662,7 +1687,13 @@ class FlashDriveMixin:
                 )
 
 
-def apply_flashdrive(model, *, num_views=4, num_frames_per_view=4, num_image_tokens_per_frame=180):
+def apply_flashdrive(
+    model, *, 
+    model_version: str = "v1", 
+    num_views=4, 
+    num_frames_per_view=4, 
+    num_image_tokens_per_frame=180
+):
     """Apply FlashDrive optimizations to any ReasoningVLA model.
 
     Usage:
@@ -1670,6 +1701,13 @@ def apply_flashdrive(model, *, num_views=4, num_frames_per_view=4, num_image_tok
         model = apply_flashdrive(model)
         model.sample_trajectories_from_flashdrive(data, streaming=True)
     """
+    if isinstance(model, Alpamayo1):
+        model_version = "v1"
+    elif isinstance(model, Alpamayo1_5):
+        model_version = "v1p5"
+    else:
+        raise ValueError(f"Unsupported model version: {model.__class__.__name__}")
+
     original_cls = model.__class__
     patched_cls = type(
         f"FlashDrive{original_cls.__name__}",
@@ -1678,6 +1716,7 @@ def apply_flashdrive(model, *, num_views=4, num_frames_per_view=4, num_image_tok
     )
     model.__class__ = patched_cls
     model._init_flashdrive_state(
+        model_version=model_version,
         num_views=num_views,
         num_frames_per_view=num_frames_per_view,
         num_image_tokens_per_frame=num_image_tokens_per_frame,

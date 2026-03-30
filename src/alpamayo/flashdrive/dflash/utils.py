@@ -1,6 +1,7 @@
 import torch
 from typing import Optional
 
+
 def build_target_layer_ids(num_target_layers: int, num_draft_layers: int):
     if num_draft_layers == 1:
         return [(num_target_layers // 2)]
@@ -12,6 +13,7 @@ def build_target_layer_ids(num_target_layers: int, num_draft_layers: int):
         for i in range(num_draft_layers)
     ]
     return target_layer_ids
+
 
 def extract_context_feature(
     hidden_states: list[torch.Tensor],

@@ -16,14 +16,15 @@
 # End-to-end example script for the inference pipeline:
 # This script loads a dataset, runs inference, and computes the minADE.
 # It can be used to test the inference pipeline.
-import os
-import json
 import argparse
 import logging
 import torch
-import time
 import numpy as np
-from alpamayo.models.alpamayo_r1 import Alpamayo1
+import sys
+import alpamayo
+sys.modules["alpamayo_r1"] = alpamayo
+
+from alpamayo.models.alpamayo1 import Alpamayo1
 from alpamayo.flashdrive import apply_flashdrive
 from alpamayo.load_physical_aiavdataset import load_physical_aiavdataset
 from alpamayo import helper
@@ -66,6 +67,8 @@ def create_streaming_inputs(
     """
     streaming_inputs = []
     avdi = helper.create_avdi()
+    vision_start_token_id = processor.tokenizer.convert_tokens_to_ids("<|vision_start|>")
+    vision_end_token_id = processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
 
     for window_idx in range(num_windows):
         # Calculate t0 for this window
@@ -73,18 +76,8 @@ def create_streaming_inputs(
         # Window 1: t0_us + 100_000 (need frame at t0+0.1s)
         # Window 2: t0_us + 200_000 (need frame at t0+0.2s)
         current_t0 = t0_us + window_idx * time_step_us
-
-        if window_idx == 0:
-            # Prefill: load full 4 frames per camera
-            data = load_physical_aiavdataset(clip_id, t0_us=current_t0, num_frames=4, avdi=avdi)
-            frames = data["image_frames"].flatten(0, 1)  # (4, 4, C, H, W) -> (16, C, H, W)
-            is_prefill = True
-        else:
-            # Streaming: load only the newest frame per camera
-            # num_frames=1 means only load the frame at current_t0
-            data = load_physical_aiavdataset(clip_id, t0_us=current_t0, num_frames=1, avdi=avdi)
-            frames = data["image_frames"].flatten(0, 1)  # (4, 1, C, H, W) -> (4, C, H, W)
-            is_prefill = False
+        data = load_physical_aiavdataset(clip_id, t0_us=current_t0, num_frames=4, avdi=avdi)
+        frames = data["image_frames"].flatten(0, 1)  # (4, 4, C, H, W) -> (16, C, H, W)
 
         messages = helper.create_message(frames)
         inputs = processor.apply_chat_template(
@@ -102,10 +95,11 @@ def create_streaming_inputs(
             "ego_history_rot": data["ego_history_rot"],
             "ego_future_xyz": data["ego_future_xyz"],
             "ego_future_rot": data["ego_future_rot"],
-            "is_prefill": is_prefill,
         }
-        # model_inputs = helper.to_device(model_inputs, "cuda")
-        streaming_inputs.append(model_inputs)
+        if window_idx > 0:
+            streaming_inputs.append(helper.convert_to_streaming_window(model_inputs, vision_start_token_id, vision_end_token_id))
+        else:
+            streaming_inputs.append(model_inputs)
 
     return streaming_inputs
 
@@ -323,7 +317,7 @@ def flashdrive_inference(args, model, processor):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model_path", type=str, default="FlashDriveVLA/Alpamayo-R1-10B-finetuned")
+    parser.add_argument("--model_path", type=str, default="FlashDrive/Alpamayo-R1-10B-finetuned")
     parser.add_argument("--warmup_steps", type=int, default=3)
     parser.add_argument("--num_steps", type=int, default=120)
     parser.add_argument("--seed", type=int, default=42)
@@ -332,15 +326,15 @@ if __name__ == "__main__":
     parser.add_argument("--t0_us", type=int, default=1_700_000)
     parser.add_argument("--time_step_us", type=int, default=100_000)
     parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument("--draft_model_path", type=str, default="FlashDriveVLA/Alpamayo-R1-10B-DFlash")
-    parser.add_argument("--quantized_model_path", type=str, default="FlashDriveVLA/Alpamayo-R1-10B-finetuned-PARO")
+    parser.add_argument("--draft_model_path", type=str, default="FlashDrive/Alpamayo-R1-10B-DFlash-B8")
+    parser.add_argument("--quantized_model_path", type=str, default="FlashDrive/Alpamayo-R1-10B-finetuned-PARO")
     parser.add_argument("--disable_compile", action="store_true")
     parser.add_argument("--disable_streaming", action="store_true")
     parser.add_argument("--disable_dflash", action="store_true")
     parser.add_argument("--disable_w4a8", action="store_true")
-    parser.add_argument("--torch_compile", type=str, default="max-autotune")
     parser.add_argument("--diffusion_steps", type=int, default=8)
     parser.add_argument("--cache_steps", type=int, nargs="*", default=[3, 4, 5, 6])
+    parser.add_argument("--torch_compile", type=str, default="max-autotune")
     parser.add_argument("--fuse_qkv", action="store_true")
     parser.add_argument("--fuse_gate_up", action="store_true")
     

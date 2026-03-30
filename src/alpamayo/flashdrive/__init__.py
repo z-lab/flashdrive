@@ -1,1 +1,1 @@
-from alpamayo.flashdrive.flashdrive_patch import apply_flashdrive, FlashDriveMixin
+from alpamayo.flashdrive.flashdrive import apply_flashdrive, FlashDriveMixin
