@@ -31,11 +31,11 @@ uv pip install --no-build-isolation .
 conda create -n flashdrive python=3.12
 conda activate flashdrive
 
-pip install -e .
-pip install --no-build-isolation flash-attn
-
 cd kernels
 pip install --no-build-isolation .
+
+pip install -e .
+pip install --no-build-isolation flash-attn
 ```
 
 ### Inference
