@@ -1,5 +1,7 @@
 # FlashDrive: Flash Vision-Language-Action Inference For Autonomous Driving
-[**Blog**](https://z-lab.ai/projects/flashdrive/) | [**Model**](https://huggingface.co/nvidia/Alpamayo-R1-10B) | [**Paper (coming soon)**]()
+[![Blog](https://img.shields.io/badge/Blog-z--lab.ai-blue)](https://z-lab.ai/projects/flashdrive/)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Model-yellow)](https://huggingface.co/nvidia/Alpamayo-R1-10B)
+[![arXiv](https://img.shields.io/badge/arXiv-coming%20soon-b31b1b)]()
 
 **FlashDrive** is algorithm-system co-design inference framework for [Alpamayo 1.5](https://huggingface.co/nvidia/Alpamayo-1.5-10B) and [Alpamayo 1](https://huggingface.co/nvidia/Alpamayo-R1-10B), NVIDIA's 10B-parameter Vision-Language-Action models for autonomous driving. It combines streaming inference, speculative reasoning, adaptive action caching, W4A8 quantization and system optimization to accelerate inference while preserving accuracy.
 <br>
@@ -10,9 +12,9 @@
   </a>
 </p>
 
-## Quick Start
+## 🚀 Quick Start
 
-### Install with uv
+### 🔧 Install with uv
 
 ```bash
 uv venv --python 3.12
@@ -25,7 +27,7 @@ cd kernels
 uv pip install --no-build-isolation .
 ```
 
-### Install with conda + pip
+### 🔧 Install with conda + pip
 
 ```bash
 conda create -n flashdrive python=3.12
@@ -38,7 +40,7 @@ pip install -e .
 pip install --no-build-isolation flash-attn
 ```
 
-### Inference
+### 💻 Inference
 
 Baseline inference (Alpamayo 1.5):
 ```bash
@@ -66,14 +68,14 @@ python scripts/flashdrive_inference_v1.py \
     --quantized_model_path FlashDriveVLA/Alpamayo-R1-10B-finetuned-PARO
 ```
 
-### Evaluation
+### 📊 Performance
 We evaluate FlashDrive on Alpamayo 1.5 and Alpamayo 1 running on an RTX PRO 6000. Every stage of the pipeline contributes to the overall speedup; no single optimization would have been sufficient on its own. With FlashDrive, latency drops further to 159ms on Alpamayo 1.5 (4.5×) and 153ms on Alpamayo 1 (4.6x), while ADE even improves.
 
 <div align="center">
   <img src="assets/speedup.png" alt="FlashDrive v.s. Alpamayo 1.5 / Alpamayo 1" width="100%">
 </div>
 
-## Citation
+## 📝 Citation
 
 ```bibtex
 @article{li2026flashdrive,
