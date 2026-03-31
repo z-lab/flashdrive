@@ -47,7 +47,7 @@ python scripts/alpamayo1_5_inference.py --model_path nvidia/Alpamayo-1.5-10B
 
 Baseline inference (Alpamayo 1):
 ```bash
-python scripts/alpamayo1_inference.py --model_path FlashDrive/Alpamayo-R1-10B-finetuned
+python scripts/alpamayo1_inference.py --model_path nvidia/Alpamayo-R1-10B
 ```
 
 FlashDrive inference (Alpamayo 1.5):
