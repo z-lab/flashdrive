@@ -51,7 +51,8 @@ from alpamayo.models.token_utils import (
     to_special_token,
 )
 from alpamayo.models.base_model import ExpertLogitsProcessor
-from alpamayo.models.alpamayo1 import Alpamayo1, Alpamayo1_5
+from alpamayo.models.alpamayo1 import Alpamayo1
+from alpamayo.models.alpamayo1_5 import Alpamayo1_5
 
 logger = logging.getLogger(__name__)
 
@@ -883,13 +884,18 @@ class FlashDriveMixin:
             padding_pos = last_pos + torch.arange(1, padding_length + 1, device=device)
             position_ids = torch.cat([position_ids, padding_pos], dim=-1)
 
-        vision_start_end_ids_ranges, traj_and_text_ids_range = self._retrieve_streaming_related_inputs(input_ids[:1])
+        (
+            vision_start_end_ids_ranges, 
+            image_token_ids_ranges, 
+            traj_and_text_ids_range
+        ) = self._retrieve_streaming_related_inputs(input_ids[:1])
         cache_position = self._create_cache_position().to(device)
 
         self._cached_position_ids = position_ids
         self._cached_rope_deltas = rope_deltas
         self._cached_attention_mask = attention_mask
         self.vision_start_end_ids_ranges = vision_start_end_ids_ranges
+        self.image_token_ids_ranges = image_token_ids_ranges
         self.traj_and_text_ids_range = traj_and_text_ids_range
 
         _ = self.vlm.model.language_model(

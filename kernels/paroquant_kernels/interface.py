@@ -49,8 +49,6 @@ class RotateTensorFunc(torch.autograd.Function):
             g_prev = torch.ops.rotation.rotate(
                 g, idx_chunk, theta_neg, None, GROUP_SIZE
             )
-            # t_prev = apply_rotation_step(t, idx_chunk, theta_neg, GROUP_SIZE)
-            # g_prev = apply_rotation_step(g, idx_chunk, theta_neg, GROUP_SIZE)
             idx_chunk = idx_chunk.view(num_groups, GROUP_SIZE)
             group_offsets = (
                 torch.arange(num_groups, device=idx_ij.device, dtype=torch.int32)

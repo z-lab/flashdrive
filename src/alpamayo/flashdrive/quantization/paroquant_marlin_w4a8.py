@@ -336,15 +336,18 @@ def load_paroquant_model(
     model_path: str,
     paro_checkpoint: str,
     *,
+    model_cls=None,
     mode: str = "streaming",
     dtype: torch.dtype = torch.bfloat16,
     device: str = "cuda"
 ):
-    from alpamayo.models.alpamayo_r1 import Alpamayo1
+    if model_cls is None:
+        from alpamayo.models.alpamayo1_5 import Alpamayo1_5
+        model_cls = Alpamayo1_5
     from alpamayo.flashdrive import apply_flashdrive
     from alpamayo.flashdrive.system import patch_for_torch_compile
 
-    model = Alpamayo1.from_pretrained(model_path, dtype=dtype)
+    model = model_cls.from_pretrained(model_path, dtype=dtype)
     model = apply_flashdrive(model)
     patch_for_torch_compile(model, mode=mode, fuse_qkv=False, fuse_gate_up=False)
     model._patched_for_compile = True
@@ -438,6 +441,7 @@ def load_paroquant_pretrained(
     save_path: str,
     base_model_path: str,
     *,
+    model_cls=None,
     mode: str = "streaming",
     device: str = "cuda",
     dtype: torch.dtype = torch.bfloat16,
@@ -450,14 +454,16 @@ def load_paroquant_pretrained(
     """
     from pathlib import Path
 
-    from alpamayo.models.alpamayo_r1 import Alpamayo1
+    if model_cls is None:
+        from alpamayo.models.alpamayo1_5 import Alpamayo1_5
+        model_cls = Alpamayo1_5
     from alpamayo.flashdrive import apply_flashdrive
     from alpamayo.flashdrive.system import patch_for_torch_compile
     from .rotation_linear import RotateLinearInt4
     from .qmodule import WQLinear
     import paroquant_kernels as _pq_kernels  # noqa: F401 — registers rotation ops
 
-    model = Alpamayo1.from_pretrained(base_model_path, dtype=dtype)
+    model = model_cls.from_pretrained(base_model_path, dtype=dtype)
     model = apply_flashdrive(model)
     patch_for_torch_compile(model, mode=mode, fuse_qkv=False, fuse_gate_up=False)
     replace_linears_with_rotate_linear(model, target="vlm", init_only=True)

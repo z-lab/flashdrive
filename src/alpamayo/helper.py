@@ -212,11 +212,9 @@ def convert_to_streaming_window(
     # Keep last frame per camera: indices [3, 7, 11, 15]
     keep_indices = [3, 7, 11, 15]
 
-    # Build new input_ids: prefix + kept image blocks + suffix
-    # no prefix = input_ids[:vs_positions[0]]
+    # Build new input_ids: kept image blocks + suffix
     suffix = input_ids[ve_positions[-1] + 1:]
     kept_blocks = [input_ids[vs_positions[i]:ve_positions[i] + 1] for i in keep_indices]
-    # new_input_ids = torch.cat([prefix] + kept_blocks + [suffix]).unsqueeze(0)
     new_input_ids = torch.cat(kept_blocks + [suffix]).unsqueeze(0)
 
     # Extract pixel_values for kept images

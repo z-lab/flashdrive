@@ -88,7 +88,6 @@ def create_non_streaming_inputs(
             "ego_future_xyz": data["ego_future_xyz"],
             "ego_future_rot": data["ego_future_rot"],
         }
-        # model_inputs = helper.to_device(model_inputs, "cuda")
         non_streaming_inputs.append(model_inputs)
 
     return non_streaming_inputs
