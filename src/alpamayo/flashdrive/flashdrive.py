@@ -108,6 +108,7 @@ class FlashDriveMixin:
         self._draft_model = draft_model
         self._dflash_block_size = getattr(draft_model, "block_size", block_size)
         self._dflash_context_len = getattr(draft_model, "context_len", context_len)
+        logger.info(f"DFlash configured: block_size={self._dflash_block_size}, context_len={self._dflash_context_len}")
 
         if target_layer_ids is not None:
             self._dflash_target_layer_ids = target_layer_ids
@@ -836,12 +837,17 @@ class FlashDriveMixin:
             if acceptance_length < block_size - 1:
                 self._crop_static_cache(current_seq_len)
 
+            context_len = target_hidden.shape[1]
             n_accepted = acceptance_length + 1
-            accepted_hidden = verify_context[:, :n_accepted, :]
-            target_hidden = torch.cat([
-                target_hidden[:, n_accepted:, :],
-                accepted_hidden,
-            ], dim=1)
+            accepted_hidden = verify_context[:, :n_accepted, :].clone()
+            if n_accepted > context_len:
+                # Accepted more tokens than context window — just take the last context_len
+                target_hidden = accepted_hidden[:, -context_len:, :]
+            else:
+                target_hidden = torch.cat([
+                    target_hidden[:, n_accepted:, :],
+                    accepted_hidden,
+                ], dim=1)
             assert target_hidden.shape[1] == context_len, "Target hidden state should have context_len tokens."
 
         output_ids = output_ids[:, :max_length]
@@ -1132,7 +1138,7 @@ class FlashDriveMixin:
     ):
         self._torch_compile = torch_compile
         if torch_compile and not hasattr(self, "_patched_for_compile"):
-            patch_for_torch_compile(self, mode="non-streaming", fuse_qkv=fuse_qkv, fuse_gate_up=fuse_gate_up)
+            patch_for_torch_compile(self, mode="non_streaming", fuse_qkv=fuse_qkv, fuse_gate_up=fuse_gate_up)
             self._patched_for_compile = True
 
         tokenized = data["tokenized_data"]
@@ -1203,7 +1209,7 @@ class FlashDriveMixin:
                     input_ids=next_token.unsqueeze(-1),
                     position_ids=self._cached_position_ids,
                     cache_position=torch.tensor([cur_pos], device=device),
-                    mode="non-streaming",
+                    mode="non_streaming",
                 )
                 cur_pos += 1
                 break
@@ -1212,7 +1218,7 @@ class FlashDriveMixin:
                 input_ids=next_token.unsqueeze(-1),
                 position_ids=self._cached_position_ids,
                 cache_position=torch.tensor([cur_pos], device=device),
-                mode="non-streaming",
+                mode="non_streaming",
             )
             cur_pos += 1
 
@@ -1249,7 +1255,7 @@ class FlashDriveMixin:
             position_ids=position_ids,
             cache_position=cache_position,
             attention_mask=attention_mask,
-            mode="non-streaming",
+            mode="non_streaming",
             diffusion_kwargs=diffusion_kwargs,
         )
 

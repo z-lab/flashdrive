@@ -702,7 +702,7 @@ def patch_for_torch_compile(
 
     Args:
         model: The model to patch.
-        mode: "streaming" or "non-streaming".
+        mode: "streaming" or "non_streaming".
         fuse_qkv: If True, fuse q/k/v projections into a single QKVLinear.
         fuse_gate_up: If True, fuse gate/up projections into a single MergedColumnLinear.
     """
