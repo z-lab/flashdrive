@@ -1075,7 +1075,10 @@ class FlashDriveMixin:
         num_samples = num_traj_samples * num_traj_sets
         streaming_input_len = seq_len
 
-        action_start_pos = self.prefill_seq_length + (traj_start_pos - streaming_input_len) + 1
+        if self.is_first_prefill:
+            action_start_pos = self.prefill_seq_length + (traj_start_pos - streaming_input_len) + 1
+        else:
+            action_start_pos = traj_start_pos + 1
 
         indices = torch.arange(self._past_key_values.max_cache_len, device=device).expand(num_samples, -1)
         is_prompt = indices < action_start_pos[:, None]
@@ -1109,6 +1112,7 @@ class FlashDriveMixin:
             pred_rot, "(b ns nj) ... -> b ns nj ...", ns=num_traj_sets, nj=num_traj_samples
         )
 
+        self._crop_static_cache(self.prefill_seq_length)
         self._update_past_key_values()
 
         if kwargs.get("return_extra", False):
