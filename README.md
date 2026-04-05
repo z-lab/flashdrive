@@ -14,6 +14,8 @@
 
 ## 🚀 Quick Start
 
+This repository has been tested on CUDA >= 12.8 and NVIDIA driver >= 580.x, on Jetson Thor, RTX 30/40/5090, and RTX PRO 6000.
+
 ### 🔧 Install with uv
 
 ```bash
@@ -39,6 +41,7 @@ pip install --no-build-isolation .
 pip install -e .
 pip install --no-build-isolation flash-attn
 ```
+
 
 ### 💻 Inference
 
