@@ -72,10 +72,16 @@ python scripts/flashdrive_inference_v1.py \
 ```
 
 ### 📊 Performance
-We evaluate FlashDrive on Alpamayo 1.5 and Alpamayo 1 running on an RTX PRO 6000. Every stage of the pipeline contributes to the overall speedup; no single optimization would have been sufficient on its own. With FlashDrive, latency drops further to 159ms on Alpamayo 1.5 (4.5×) and 153ms on Alpamayo 1 (4.6x), while ADE even improves.
+We evaluate FlashDrive on Alpamayo 1.5 running on an RTX PRO 6000. Every stage of the pipeline contributes to the overall speedup; no single optimization would have been sufficient on its own. With FlashDrive, latency drops further to 159ms, a 4.5× speedup, while ADE even improves.
 
 <div align="center">
-  <img src="assets/speedup.png" alt="FlashDrive v.s. Alpamayo 1.5 / Alpamayo 1" width="100%">
+  <img src="assets/performance.png" alt="FlashDrive v.s. Alpamayo 1.5" width="100%">
+</div>
+
+On other consumer-grade GPU devices, FlashDrive can achieve higher speedup up to 5.7x.
+
+<div align="center">
+  <img src="assets/cross_device.png" alt="FlashDrive v.s. Alpamayo 1.5" width="100%">
 </div>
 
 ## 📝 Citation
