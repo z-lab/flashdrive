@@ -14,7 +14,7 @@
 
 ## 🚀 Quick Start
 
-This repository has been tested on CUDA >= 12.8 and NVIDIA driver >= 580.x, on Jetson Thor, RTX 30/40/5090, and RTX PRO 6000.
+This repository has been tested on CUDA >= 12.8 and NVIDIA driver >= 570.x, on Jetson Thor, RTX 30/40/5090, and RTX PRO 6000. For Blackwell devices, please upgrade to CUDA >= 13.0 and NVIDIA driver >= 580.x.
 
 ### 🔧 Install with uv
 
