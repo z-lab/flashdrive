@@ -14,7 +14,16 @@
 
 ## 🚀 Quick Start
 
-This repository has been tested on CUDA >= 12.8 and NVIDIA driver >= 570.x, on Jetson Thor, RTX 30/40/5090, and RTX PRO 6000. For Blackwell devices, please upgrade to CUDA >= 13.0 and NVIDIA driver >= 580.x.
+### ⚙️ Supported Configuration
+
+| | |
+|---|---|
+| **OS / Arch** | Linux x86_64 |
+| **Python** | 3.12 |
+| **CUDA / Driver** | CUDA 12.8, NVIDIA driver >= 580.x |
+| **GPU** | Any NVIDIA GPU with compute capability >= 8.0 |
+
+The default install targets **CUDA 12.8**, which works on Jetson Thor, RTX 30/40 series, and RTX PRO 6000. For **Blackwell GPUs using CUDA>=13** (e.g. RTX 5090), use the `cu13` extra as noted below.
 
 ### 🔧 Install with uv
 
@@ -29,6 +38,11 @@ cd kernels
 uv pip install --no-build-isolation .
 ```
 
+For Blackwell GPUs with CUDA 13, replace `uv sync` with:
+```bash
+uv sync --extra cu13
+```
+
 ### 🔧 Install with conda + pip
 
 ```bash
@@ -37,9 +51,15 @@ conda activate flashdrive
 
 cd kernels
 pip install --no-build-isolation .
+cd ..
 
 pip install -e .
 pip install --no-build-isolation flash-attn
+```
+
+For Blackwell GPUs with CUDA 13, replace `pip install -e .` with:
+```bash
+pip install -e ".[cu13]"
 ```
 
 
