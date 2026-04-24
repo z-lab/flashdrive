@@ -49,12 +49,12 @@ uv sync --extra cu13
 conda create -n flashdrive python=3.12
 conda activate flashdrive
 
-cd kernels
-pip install --no-build-isolation .
-cd ..
-
 pip install -e .
 pip install --no-build-isolation flash-attn
+
+cd kernels
+pip install --no-build-isolation .
+
 ```
 
 For Blackwell GPUs with CUDA 13, replace `pip install -e .` with:
