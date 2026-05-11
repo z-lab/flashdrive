@@ -27,4 +27,5 @@ RUN uv sync --frozen && \
 ENV PATH="/workspace/flashdrive/.venv/bin:$PATH"
 ENV VIRTUAL_ENV="/workspace/flashdrive/.venv"
 
-ENTRYPOINT ["python", "src/alpamayo_r1/test_inference.py"]
+ENTRYPOINT ["python"]
+CMD ["scripts/flashdrive_inference_v1p5.py"]
