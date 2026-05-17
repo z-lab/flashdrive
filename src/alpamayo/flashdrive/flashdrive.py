@@ -1290,8 +1290,15 @@ class FlashDriveMixin:
         num_traj_samples: int,
         num_traj_sets: int,
         diffusion_kwargs: dict[str, Any] | None,
+        torch_compile: str = "max-autotune",
+        fuse_qkv: bool = False,
+        fuse_gate_up: bool = False,
         **kwargs: Any,
     ):
+        self._torch_compile = torch_compile
+        if torch_compile and not hasattr(self, "_patched_for_compile"):
+            patch_for_torch_compile(self, mode="streaming", fuse_qkv=fuse_qkv, fuse_gate_up=fuse_gate_up)
+            self._patched_for_compile = True
         self._ensure_dflash_refs()
 
         tokenized = data["tokenized_data"]
@@ -1478,8 +1485,16 @@ class FlashDriveMixin:
         num_traj_samples: int,
         num_traj_sets: int,
         diffusion_kwargs: dict[str, Any] | None,
+        torch_compile: str = "max-autotune",
+        fuse_qkv: bool = False,
+        fuse_gate_up: bool = False,
         **kwargs: Any,
     ):
+        self._torch_compile = torch_compile
+        if torch_compile and not hasattr(self, "_patched_for_compile"):
+            patch_for_torch_compile(self, mode="streaming", fuse_qkv=fuse_qkv, fuse_gate_up=fuse_gate_up)
+            self._patched_for_compile = True
+        self._ensure_dflash_refs()
 
         tokenized = data["tokenized_data"]
         input_ids = tokenized["input_ids"]
