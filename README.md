@@ -109,7 +109,7 @@ On other consumer-grade GPU devices, FlashDrive can achieve higher speedup up to
 ```bibtex
 @article{li2026flashdrive,
       title={FlashDrive: Flash Vision-Language-Action Inference For Autonomous Driving},
-      author={Zekai Li, Yihao Liang, Hongfei Zhang, Jian Chen, Zhijian Liu},
+      author={Zekai Li, Yihao Liang, Hongfei Zhang, Jian Chen, Yesheng Liang, Zhijian Liu},
       year={2026}
 }
 ```
