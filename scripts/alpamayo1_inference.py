@@ -138,7 +138,8 @@ def alpamayo1_inference(args, model, processor):
         processor=processor,
         num_windows=args.num_steps,
         clip_id=args.clip_id,
-        processor=processor,
+        t0_us=args.t0_us,
+        time_step_us=args.time_step_us,
     )
     logger.info("Warming up model...")
     warmup_steps = args.warmup_steps

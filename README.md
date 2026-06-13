@@ -79,7 +79,7 @@ FlashDrive inference (Alpamayo 1.5):
 ```bash
 python scripts/flashdrive_inference_v1p5.py \
     --model_path FlashDriveVLA/Alpamayo-1.5-10B-finetuned \
-    --draft_model_path FlashDriveVLA/Alpamayo-1.5-10B-DFlash \
+    --draft_model_path FlashDriveVLA/Alpamayo-1.5-DFlash \
     --quantized_model_path FlashDriveVLA/Alpamayo-1.5-10B-finetuned-PARO
 ```
 
@@ -87,7 +87,7 @@ FlashDrive inference (Alpamayo 1):
 ```bash
 python scripts/flashdrive_inference_v1.py \
     --model_path FlashDriveVLA/Alpamayo-R1-10B-finetuned \
-    --draft_model_path FlashDriveVLA/Alpamayo-R1-10B-DFlash-B8 \
+    --draft_model_path FlashDriveVLA/Alpamayo-R1-DFlash \
     --quantized_model_path FlashDriveVLA/Alpamayo-R1-10B-finetuned-PARO
 ```
 
