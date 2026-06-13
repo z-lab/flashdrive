@@ -24,9 +24,13 @@ import sys
 import alpamayo
 sys.modules["alpamayo_r1"] = alpamayo
 
+# Fix the slow Conv3D kernel in torch 2.9
+import alpamayo.flashdrive.system.patches
+
 from alpamayo.models.alpamayo1 import Alpamayo1
 from alpamayo import helper
 from alpamayo.load_physical_aiavdataset import load_physical_aiavdataset
+
 
 logging.basicConfig(
     level=logging.INFO,
