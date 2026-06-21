@@ -1,6 +1,5 @@
 import logging
 import sys
-from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
@@ -65,55 +64,8 @@ class _TrajectoryTokenMask(LogitsProcessor):
         return scores
 
 
-@dataclass
-class GenerationStats:
-    total_tokens: int = 0
-    total_iterations: int = 0
-    acceptance_lengths: list[int] = field(default_factory=list)
-    draft_matches: list[int] = field(default_factory=list)
-    tokens_verified: list[int] = field(default_factory=list)
-    hit_stop: list[bool] = field(default_factory=list)
-    drafting_iterations: int = 0
-    prefill_time_ms: float = 0.0
-    vit_time_ms: float = 0.0
-    llm_prefill_time_ms: float = 0.0
-    decode_time_ms: float = 0.0
-    block_size: int = 8
-    draft_time_ms: float = 0.0
-    verify_time_ms: float = 0.0
-    cache_time_ms: float = 0.0
-    sample_time_ms: float = 0.0
-    lm_head_time_ms: float = 0.0
-
-    @property
-    def mean_acceptance_length(self) -> float:
-        if not self.acceptance_lengths:
-            return 0.0
-        return sum(self.acceptance_lengths) / len(self.acceptance_lengths)
-
-    @property
-    def mean_match_length(self) -> float:
-        if not self.draft_matches:
-            return 0.0
-        return sum(self.draft_matches) / len(self.draft_matches)
-
-    @property
-    def acceptance_rate(self) -> float:
-        if self.drafting_iterations == 0:
-            return 0.0
-        total_possible = self.drafting_iterations * self.block_size
-        total_accepted = sum(self.acceptance_lengths)
-        return total_accepted / total_possible if total_possible > 0 else 0.0
-
-    @property
-    def match_rate(self) -> float:
-        total_verified = sum(self.tokens_verified)
-        total_matched = sum(self.draft_matches)
-        return total_matched / total_verified if total_verified > 0 else 0.0
-
-
 def load_dflash_draft_model(
-    draft_model_name_or_path: str = "FlashDriveVLA/Alpamayo-R1-10B-DFlash",
+    draft_model_name_or_path: str = "z-lab/Alpamayo-R1-DFlash",
     device: str | torch.device = "cuda",
     dtype: torch.dtype = torch.bfloat16,
     dflash_path: str | Path | None = None,

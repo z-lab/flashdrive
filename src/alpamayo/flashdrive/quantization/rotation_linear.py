@@ -1,8 +1,6 @@
 import torch, torch.nn as nn
 import paroquant_kernels  # noqa: F401 - registers torch.ops.rotation.rotate
 from .qmodule import WQLinear
-from .rotation_utils import rotate_tensor, quantizer
-from .quantization_utils import pseudo_quantize_tensor
 
 
 class Rotation(nn.Module):
@@ -75,48 +73,6 @@ class RotateLinearInt4(nn.Module):
         self.qlinear = WQLinear(
             4, 128, self.in_features, self.out_features, bias, dtype=dtype
         )
-
-    @classmethod
-    def from_linear(
-        cls,
-        linear,
-        rotation_angles=None,
-        rotation_pairs=None,
-        channel_scales=None,
-        qscales=None,
-        qzeros=None,
-        rotate_weight=False,
-        init_only=True,
-    ):
-        rotate_linear = cls(
-            linear.in_features,
-            linear.out_features,
-            linear.bias is not None,
-            linear.weight.dtype,
-            rotation_angles,
-            rotation_pairs,
-            channel_scales,
-        )
-        if rotate_weight:
-            with torch.no_grad():
-                w = linear.weight.data.detach().clone()
-                w = rotate_tensor(w, rotation_angles, rotation_pairs, channel_scales)
-                if qscales is not None:
-                    w = pseudo_quantize_tensor(
-                        w, 4, q_group_size=128, qzeros=qzeros, qscales=qscales
-                    )
-                    qzeros = qzeros.view(w.size(0), -1)
-                    qscales = qscales.view(w.size(0), -1)
-                linear.weight.copy_(w)
-        if init_only:
-            return rotate_linear
-        linear.to(torch.half)
-
-        assert (qscales is None) == (qzeros is None)
-        rotate_linear.qlinear = quantizer(
-            linear, 4, 128, qscales=qscales, qzeros=qzeros
-        )
-        return rotate_linear
 
     @torch.no_grad()
     def forward(self, x):

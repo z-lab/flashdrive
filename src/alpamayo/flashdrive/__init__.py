@@ -1,1 +1,3 @@
-from alpamayo.flashdrive.flashdrive import apply_flashdrive, FlashDriveMixin
+from alpamayo.flashdrive.apply import apply_flashdrive, FlashDriveMixin
+
+__all__ = ["apply_flashdrive", "FlashDriveMixin"]

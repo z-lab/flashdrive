@@ -78,17 +78,17 @@ python scripts/alpamayo1_inference.py --model_path nvidia/Alpamayo-R1-10B
 FlashDrive inference (Alpamayo 1.5):
 ```bash
 python scripts/flashdrive_inference_v1p5.py \
-    --model_path FlashDriveVLA/Alpamayo-1.5-10B-finetuned \
-    --draft_model_path FlashDriveVLA/Alpamayo-1.5-DFlash \
-    --quantized_model_path FlashDriveVLA/Alpamayo-1.5-10B-finetuned-PARO
+    --model_path z-lab/Alpamayo-1.5-10B-finetuned \
+    --draft_model_path z-lab/Alpamayo-1.5-DFlash \
+    --quantized_model_path z-lab/Alpamayo-1.5-10B-finetuned-PARO
 ```
 
 FlashDrive inference (Alpamayo 1):
 ```bash
 python scripts/flashdrive_inference_v1.py \
-    --model_path FlashDriveVLA/Alpamayo-R1-10B-finetuned \
-    --draft_model_path FlashDriveVLA/Alpamayo-R1-DFlash \
-    --quantized_model_path FlashDriveVLA/Alpamayo-R1-10B-finetuned-PARO
+    --model_path z-lab/Alpamayo-R1-10B-finetuned \
+    --draft_model_path z-lab/Alpamayo-R1-DFlash \
+    --quantized_model_path z-lab/Alpamayo-R1-10B-finetuned-PARO
 ```
 
 ### 📊 Performance

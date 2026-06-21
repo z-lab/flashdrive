@@ -1,23 +1,15 @@
-"""Convert ParoQuant WQLinear checkpoint → vLLM Marlin W4A8 (INT4 weight + INT8 activation).
+"""Inference loading for ParoQuant W4A8 models (INT4 weight + INT8 activation).
 
-Correct conversion pipeline:
-    WQLinear int16 → unpack → raw int4 (N,K)
-    → AWQ int32 repack (with [0,2,4,6,1,3,5,7] interleave)
-    → vLLM awq_marlin_repack (is_a_8bit=True, 32×32 tile)
-    → marlin_act_int8_process_scales (FP16 scale → INT16 + global_scale)
-    → awq_to_marlin_zero_points (is_a_8bit=True)
-
-Usage — standalone verification:
-    python paroquant_marlin_w4a8.py --checkpoint /path/to/ckpt.pt
-
-Usage — as a library:
-    from paroquant_marlin_w4a8 import MarlinW4A8Linear, convert_wqlinear_layer
+Reconstructs the quantized module tree (RotateLinearInt4 + Marlin W4A8 linears)
+and loads pre-quantized weights from a saved checkpoint. See
+``load_paroquant_pretrained``. The checkpoint-production / export path
+(WQLinear → AWQ → Marlin conversion, saving) is not part of inference and has
+been removed.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import NamedTuple
 
 import torch
 import torch.nn as nn
@@ -67,92 +59,15 @@ def _iter_linears(module, prefix=""):
             yield full, module, name, child
         yield from _iter_linears(child, full)
 
-def unpack_wqlinear_qweight(
-    qweight: torch.Tensor,
-    out_features: int,
-    in_features: int,
-    interleave: int = 4,
-    kstride: int = 64,
-) -> torch.Tensor:
-
-    N, K = out_features, in_features
-
-    pw = qweight.view(torch.uint16).to(torch.int32)
-    v0 = pw & 0xF
-    v1 = (pw >> 4) & 0xF
-    v2 = (pw >> 8) & 0xF
-    v3 = (pw >> 12) & 0xF
-    x = torch.stack([v0, v1, v2, v3], dim=-1)  # (N//4, K, 4)
-
-    x = x.reshape(N // interleave, K // kstride, kstride, interleave)
-    x = x.reshape(N // interleave, K // kstride, interleave, kstride)
-    x = x.permute(0, 2, 1, 3).reshape(N, K)
-
-    x = x.reshape(N, K // 32, 4, 2, 4)
-    x = x.permute(0, 1, 2, 4, 3).reshape(N, K)
-
-    x = x.reshape(N, K // 32, 4, 4, 2)
-    x = x.permute(0, 1, 3, 2, 4).reshape(N, K)
-
-    return x
-
-
-_AWQ_ORDER = [0, 2, 4, 6, 1, 3, 5, 7]
-
-
-def pack_awq_int32(values: torch.Tensor) -> torch.Tensor:
-    rows, cols = values.shape
-    assert cols % 8 == 0, f"cols={cols} must be divisible by 8"
-    flat = values.to(torch.int32).reshape(rows, cols // 8, 8)
-    reordered = flat[:, :, _AWQ_ORDER]
-    packed = torch.zeros(rows, cols // 8, dtype=torch.int32, device=values.device)
-    for i in range(8):
-        packed |= (reordered[:, :, i] & 0xF) << (4 * i)
-    return packed
-
-
-class AWQBuffers(NamedTuple):
-    qweight: torch.Tensor   # (K, N//8) int32
-    scales: torch.Tensor    # (num_groups, N) float16
-    qzeros: torch.Tensor    # (num_groups, N//8) int32
-    int4_values: torch.Tensor  # (N, K) int32  — raw int4, for verification
-    zeros: torch.Tensor     # (num_groups, N) int32 — raw zeros, for verification
-
-
-def wqlinear_to_awq(
-    qweight_i16: torch.Tensor,
-    scales: torch.Tensor,
-    scaled_zeros: torch.Tensor,
-    out_features: int,
-    in_features: int,
-    group_size: int,
-) -> AWQBuffers:
-    N, K = out_features, in_features
-    num_groups = K // group_size
-
-    int4_NK = unpack_wqlinear_qweight(qweight_i16, N, K)
-
-    awq_qweight = pack_awq_int32(int4_NK.t().contiguous())
-
-    awq_scales = scales[:num_groups, :N].contiguous().to(torch.float16)
-
-    safe_sc = awq_scales.float().clone()
-    safe_sc[safe_sc.abs() < 1e-10] = 1.0
-    sz = scaled_zeros[:num_groups, :N].float()
-    zeros = (-sz / safe_sc).round().clamp(0, 15).to(torch.int32)
-
-    awq_qzeros = pack_awq_int32(zeros)
-
-    return AWQBuffers(awq_qweight, awq_scales, awq_qzeros, int4_NK, zeros)
 
 
 class MarlinW4A8Linear(nn.Module):
     """INT4 weight + per-token INT8 activation linear via vLLM Marlin kernel.
 
-    Lifecycle:
-        1. create instance
-        2. call load_from_awq(awq_qweight, awq_scales, awq_qzeros, bias)
-           — this does AWQ → Marlin conversion (repack, scale quant, etc.)
+    Lifecycle (inference):
+        1. create instance (empty Marlin buffers)
+        2. load pre-converted Marlin buffers from the checkpoint via
+           ``load_state_dict`` (see ``_load_from_state_dict``)
         3. forward(x)  — dynamically quantises x to INT8, runs Marlin GEMM
     """
 
@@ -174,50 +89,6 @@ class MarlinW4A8Linear(nn.Module):
         self.register_buffer("g_idx_sort_indices", torch.empty(0, dtype=torch.int32))
         self.register_buffer("input_global_scale", torch.ones(1, dtype=torch.float32))
         self.register_buffer("bias", None)
-
-    def load_from_awq(self, awq_qweight, awq_scales, awq_qzeros, bias=None):
-        """AWQ int32 buffers → Marlin W4A8 format (on same device as inputs)."""
-        from vllm import _custom_ops as ops
-        from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-            awq_to_marlin_zero_points,
-            marlin_act_int8_process_scales,
-            marlin_make_empty_g_idx,
-            marlin_make_workspace_new,
-            marlin_permute_scales,
-        )
-
-        dev = awq_qweight.device
-        K, N = self.in_features, self.out_features
-
-        self.workspace = marlin_make_workspace_new(dev)
-        self.g_idx = marlin_make_empty_g_idx(dev)
-        self.g_idx_sort_indices = marlin_make_empty_g_idx(dev)
-
-        self.qweight = ops.awq_marlin_repack(
-            awq_qweight, size_k=K, size_n=N, num_bits=4, is_a_8bit=True,
-        )
-
-        marlin_scales = marlin_permute_scales(
-            awq_scales, size_k=K, size_n=N,
-            group_size=self.group_size, is_a_8bit=True,
-        )
-
-        num_groups = K // self.group_size
-        if num_groups > 1:
-            marlin_scales, global_s = marlin_act_int8_process_scales(marlin_scales)
-        else:
-            global_s = torch.ones(1, dtype=torch.float32, device=dev)
-        self.scales = marlin_scales
-        self.input_global_scale = global_s
-
-        self.qzeros = awq_to_marlin_zero_points(
-            awq_qzeros, size_k=num_groups, size_n=N, num_bits=4, is_a_8bit=True,
-        )
-
-        if bias is not None:
-            self.register_buffer("bias", bias)
-        else:
-            self.bias = None
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata,
                               strict, missing_keys, unexpected_keys, error_msgs):
@@ -259,21 +130,6 @@ class MarlinW4A8Linear(nn.Module):
         )
 
 
-def convert_wqlinear_layer(qweight_i16, scales, scaled_zeros,
-                           out_features, in_features, group_size,
-                           bias=None, device="cuda"):
-    awq = wqlinear_to_awq(qweight_i16, scales, scaled_zeros,
-                           out_features, in_features, group_size)
-    mod = MarlinW4A8Linear(in_features, out_features, group_size)
-    mod.load_from_awq(
-        awq.qweight.to(device),
-        awq.scales.to(device),
-        awq.qzeros.to(device),
-        bias=bias.to(device) if bias is not None else None,
-    )
-    return mod, awq
-
-
 def _wrap_rotate_linears(model, target="vlm"):
     layers = _get_alpamayo_layers(model, target)
     for layer in layers:
@@ -301,140 +157,6 @@ def replace_linears_with_rotate_linear(
                 dtype=torch.float16,
             )
             setattr(parent, child_name, rotate_linear)
-
-
-def _sanitise_channel_scales(model):
-    """Clamp rotation channel_scales to prevent fp16 overflow → NaN.
-
-    Some ParoQuant checkpoints contain INF or near-overflow values in the
-    ``rotation.channel_scales`` buffer.  When multiplied by activations in
-    the fp16 rotation kernel, these produce NaN.  Clamping to a safe range
-    fixes the issue with negligible effect on accuracy.
-    """
-
-    FP16_MAX = 65504.0
-    SAFE_MAX = FP16_MAX / 128.0  # ~512
-
-    n_fixed = 0
-    for name, mod in model.named_modules():
-        if not isinstance(mod, RotateLinearInt4):
-            continue
-        cs = mod.rotation.channel_scales
-        bad_mask = torch.isinf(cs) | torch.isnan(cs) | (cs.abs() > SAFE_MAX)
-        n_bad = bad_mask.sum().item()
-        if n_bad > 0:
-            with torch.no_grad():
-                cs.clamp_(-SAFE_MAX, SAFE_MAX)
-            n_fixed += 1
-            logger.warning(
-                f"  Clamped {n_bad}/{cs.numel()} channel_scales in {name} "
-                f"(had INF/NaN/overflow values)"
-            )
-
-
-def load_paroquant_model(
-    model_path: str,
-    paro_checkpoint: str,
-    *,
-    model_cls=None,
-    mode: str = "streaming",
-    dtype: torch.dtype = torch.bfloat16,
-    device: str = "cuda"
-):
-    if model_cls is None:
-        from alpamayo.models.alpamayo1_5 import Alpamayo1_5
-        model_cls = Alpamayo1_5
-    from alpamayo.flashdrive import apply_flashdrive
-    from alpamayo.flashdrive.system import patch_for_torch_compile
-
-    model = model_cls.from_pretrained(model_path, dtype=dtype)
-    model = apply_flashdrive(model)
-    patch_for_torch_compile(model, mode=mode, fuse_qkv=False, fuse_gate_up=False)
-    model._patched_for_compile = True
-
-    replace_linears_with_rotate_linear(model, target="vlm", init_only=True)
-    paro_sd = torch.load(paro_checkpoint, map_location="cpu", weights_only=True)
-
-    missing, unexpected = model.load_state_dict(paro_sd, strict=False)
-    if missing:
-        quant_missing = [k for k in missing if any(
-            s in k for s in ("qlinear", "rotation", "qweight", "scales", "scaled_zeros")
-        )]
-        logger.warning(f"Missing keys ({len(missing)} total, {len(quant_missing)} quant-related)")
-        if quant_missing:
-            logger.warning(f"  CRITICAL quant missing: {quant_missing[:10]}")
-        else:
-            logger.info(f"  Missing (non-quant): {missing[:5]}...")
-    if unexpected:
-        logger.warning(f"Unexpected keys ({len(unexpected)}): {unexpected[:20]}")
-    del paro_sd
-
-    n_zero_scales = 0
-    for name, param in model.named_parameters():
-        if "scales" in name and param.numel() > 0:
-            if torch.all(param == 0):
-                n_zero_scales += 1
-                if n_zero_scales <= 3:
-                    logger.warning(f"  ZERO scales: {name} shape={param.shape}")
-    for name, buf in model.named_buffers():
-        if "scales" in name and buf.numel() > 0:
-            if torch.all(buf == 0):
-                n_zero_scales += 1
-                if n_zero_scales <= 3:
-                    logger.warning(f"  ZERO scales (buffer): {name} shape={buf.shape}")
-    if n_zero_scales > 0:
-        logger.error(f"CRITICAL: {n_zero_scales} layers have zero scales — checkpoint keys likely mismatched!")
-    else:
-        logger.info("All scales are non-zero (checkpoint loaded correctly)")
-
-    _sanitise_channel_scales(model)
-    _wrap_rotate_linears(model, target="vlm")
-
-    model = model.to(device)
-    model.eval()
-
-    return model
-
-
-def convert_model_to_marlin_w4a8(model):
-    n = 0
-    for name, mod in model.named_modules():
-        if not isinstance(mod, RotateLinearInt4):
-            continue
-        wq = mod.qlinear
-        if not isinstance(wq, WQLinear):
-            continue
-        marlin, _ = convert_wqlinear_layer(
-            wq.qweight.data, wq.scales.data, wq.scaled_zeros.data,
-            wq.out_features, wq.in_features, wq.group_size,
-            bias=wq.bias, device=wq.qweight.device,
-        )
-        mod.qlinear = marlin
-        n += 1
-    return n
-
-
-def save_paroquant_pretrained(model: nn.Module, save_path: str) -> None:
-    """Save a fully converted W4A8 model via HuggingFace save_pretrained.
-
-    Saves config.json + sharded safetensors containing Marlin-format
-    weights, rotation parameters, and (optionally fused) expert weights.
-    """
-    import json as _json
-    from pathlib import Path
-
-    save_path = str(save_path)
-    model.save_pretrained(save_path)
-
-    meta = {
-        "format": "paroquant_marlin_w4a8",
-        "num_quantized_layers": sum(
-            1 for _, m in model.named_modules()
-            if type(m).__name__ == "MarlinW4A8Linear"
-        ),
-    }
-    Path(save_path, "w4a8_config.json").write_text(_json.dumps(meta, indent=2))
-    logger.info(f"Saved W4A8 model to {save_path}")
 
 
 def load_paroquant_pretrained(

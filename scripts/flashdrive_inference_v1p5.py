@@ -18,6 +18,7 @@
 # It can be used to test the inference pipeline.
 import argparse
 import logging
+import time
 import torch
 import numpy as np
 import sys
@@ -311,20 +312,30 @@ def flashdrive_inference(args, model, processor):
     warmup_model(args, model, processor, all_inputs)
 
     minADE_list = []
+    latencies = []
     for i, model_inputs in enumerate(all_inputs[warmup_steps:]):
+        torch.cuda.synchronize()
+        _t0 = time.perf_counter()
         if not args.disable_streaming:
             minADE, _ = run_streaming_inference(args, model, model_inputs, _logging=True)
             minADE_list.append(minADE)
         else:
             minADE, _ = run_non_streaming_inference(args, model, model_inputs, _logging=True)
             minADE_list.append(minADE)
-        logger.info(f"Step {i+1+warmup_steps}/{len(all_inputs)} completed")
+        torch.cuda.synchronize()
+        lat_ms = (time.perf_counter() - _t0) * 1000.0
+        latencies.append(lat_ms)
+        logger.info(f"Step {i+1+warmup_steps}/{len(all_inputs)} completed | Latency: {lat_ms:.1f} ms")
     logger.info(f"Average MinADE: {np.mean(minADE_list)}")
+    logger.info(
+        f"LATENCY_SUMMARY ms: mean={np.mean(latencies):.1f} median={np.median(latencies):.1f} "
+        f"min={np.min(latencies):.1f} p90={np.percentile(latencies, 90):.1f} n={len(latencies)}"
+    )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model_path", type=str, default="FlashDriveVLA/Alpamayo-1.5-10B-finetuned")
+    parser.add_argument("--model_path", type=str, default="z-lab/Alpamayo-1.5-10B-finetuned")
     parser.add_argument("--warmup_steps", type=int, default=3)
     parser.add_argument("--num_steps", type=int, default=120)
     parser.add_argument("--seed", type=int, default=42)
@@ -333,8 +344,8 @@ if __name__ == "__main__":
     parser.add_argument("--t0_us", type=int, default=1_700_000)
     parser.add_argument("--time_step_us", type=int, default=100_000)
     parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument("--draft_model_path", type=str, default="FlashDriveVLA/Alpamayo-1.5-10B-DFlash")
-    parser.add_argument("--quantized_model_path", type=str, default="FlashDriveVLA/Alpamayo-1.5-10B-finetuned-PARO")
+    parser.add_argument("--draft_model_path", type=str, default="z-lab/Alpamayo-1.5-DFlash")
+    parser.add_argument("--quantized_model_path", type=str, default="z-lab/Alpamayo-1.5-10B-finetuned-PARO")
     parser.add_argument("--disable_compile", action="store_true", default=False)
     parser.add_argument("--disable_streaming", action="store_true", default=False)
     parser.add_argument("--disable_dflash", action="store_true", default=False)
