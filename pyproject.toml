@@ -1,27 +1,29 @@
 [project]
-name = "alpamayo"
+name = "flashdrive"
 version = "0.1.0"
+description = "FlashDrive: an inference-only acceleration patch (streaming, DFlash speculative decoding, W4A8/PARO quantization) applied on top of the external Alpamayo VLA models."
 requires-python = "==3.12.*"
 dependencies = [
-  "accelerate>=1.12.0",
-  "av>=16.0.1,<17",
+  # External Alpamayo model packages that FlashDrive patches at runtime.
+  "alpamayo1_5 @ git+https://github.com/NVlabs/alpamayo1.5",
+  "alpamayo_r1 @ git+https://github.com/NVlabs/alpamayo",
+  # Runtime deps used directly by the patch code.
   "einops>=0.8.1",
-  "hydra-colorlog>=1.2.0",
-  "hydra-core>=1.3.2",
   "numpy>=2.2.0",
-  "physical_ai_av==0.2.0",
-  "pillow>=12.0.0",
-  "scipy>=1.17.0",
   "torch==2.9.1",
   "torchvision>=0.24.0",
   "transformers==4.57.1",
   "vllm==0.16.0",
-  "hf_transfer==0.1.9"
+  "hf_transfer==0.1.9",
 ]
 
 [build-system]
 requires = ["setuptools>=75.0"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["flashdrive*"]
 
 [project.optional-dependencies]
 # Default CUDA 12.8 target (mirrors main dependencies). Exists primarily so uv

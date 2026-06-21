@@ -20,17 +20,18 @@ FlashDrive is applied as a runtime patch: the original Alpamayo model classes
 :func:`apply_flashdrive` synthesizes a subclass that mixes the feature patches
 ahead of the original class in the MRO. Each feature lives in its own module:
 
-* :class:`alpamayo.flashdrive.base.FlashDriveBaseMixin` — shared scaffold
-* :class:`alpamayo.flashdrive.streaming_patch.StreamingMixin` — streaming
-* :class:`alpamayo.flashdrive.dflash_patch.DFlashMixin` — speculative decoding
-* :mod:`alpamayo.flashdrive.paroquant_patch` — W4A8 quantization (model surgery)
+* :class:`flashdrive.base.FlashDriveBaseMixin` — shared scaffold
+* :class:`flashdrive.streaming_patch.StreamingMixin` — streaming
+* :class:`flashdrive.dflash_patch.DFlashMixin` — speculative decoding
+* :mod:`flashdrive.paroquant_patch` — W4A8 quantization (model surgery)
 """
 
-from alpamayo.flashdrive.base import FlashDriveBaseMixin
-from alpamayo.flashdrive.streaming_patch import StreamingMixin
-from alpamayo.flashdrive.dflash_patch import DFlashMixin
-from alpamayo.models.alpamayo1 import Alpamayo1
-from alpamayo.models.alpamayo1_5 import Alpamayo1_5
+from flashdrive.base import FlashDriveBaseMixin
+from flashdrive.streaming_patch import StreamingMixin
+from flashdrive.dflash_patch import DFlashMixin
+from flashdrive.diffusion_patch import apply_diffusion_cache_patch
+from alpamayo_r1.models.alpamayo_r1 import AlpamayoR1 as Alpamayo1
+from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
 
 
 class FlashDriveMixin(FlashDriveBaseMixin, StreamingMixin, DFlashMixin):
@@ -76,4 +77,19 @@ def apply_flashdrive(
         num_frames_per_view=num_frames_per_view,
         num_image_tokens_per_frame=num_image_tokens_per_frame,
     )
+    # Add euler_with_cache support to the model's diffusion (for action caching).
+    if getattr(model, "diffusion", None) is not None:
+        apply_diffusion_cache_patch(type(model.diffusion))
+
+    # DFlash's multi-token block verify builds its mask via create_causal_mask,
+    # whose result under flash_attention_2 vs sdpa is consumed differently by the two
+    # VLM backbones. Empirically the Cosmos backbone (Alpamayo 1.5) needs the explicit
+    # mask that sdpa produces (flash_attention_2 -> None -> non-causal block -> garbage),
+    # while the Qwen3-VL backbone (Alpamayo 1 / R1) needs flash_attention_2 (sdpa's
+    # explicit mask makes it emit an empty CoT). So force sdpa only for v1.5.
+    if model_version == "v1p5":
+        try:
+            model.vlm.model.language_model.config._attn_implementation = "sdpa"
+        except AttributeError:
+            pass
     return model

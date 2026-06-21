@@ -21,9 +21,9 @@ FlashDrive rollout: state init, torch.compile-wrapped primitives
 standard token-by-token decode loop, the shared action-sampling tail, and the
 single `_rollout` driver that the public `sample_trajectories_from_flashdrive`
 dispatches to. The streaming- and dflash-specific behaviour it calls into lives
-in :mod:`alpamayo.flashdrive.streaming_patch` and
-:mod:`alpamayo.flashdrive.dflash_patch`; both are mixed onto the model together
-with this class by :func:`alpamayo.flashdrive.apply.apply_flashdrive`.
+in :mod:`flashdrive.streaming_patch` and
+:mod:`flashdrive.dflash_patch`; both are mixed onto the model together
+with this class by :func:`flashdrive.apply.apply_flashdrive`.
 """
 
 import logging
@@ -39,13 +39,13 @@ from transformers.generation.logits_process import (
     TopPLogitsWarper,
 )
 
-from alpamayo.flashdrive.system import StaticCache, patch_for_torch_compile
-from alpamayo.models.token_utils import (
+from flashdrive.system import StaticCache, patch_for_torch_compile
+from alpamayo1_5.models.token_utils import (
     extract_text_tokens,
     replace_padding_after_eos,
     to_special_token,
 )
-from alpamayo.models.base_model import ExpertLogitsProcessor
+from alpamayo1_5.models.alpamayo1_5 import ExpertLogitsProcessor
 
 logger = logging.getLogger(__name__)
 

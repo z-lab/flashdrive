@@ -19,13 +19,13 @@
 inference: parsing per-view frame token ranges, the rolling KV-cache shift
 across frames, streaming cache positions / attention masks, and the one-time
 multi-frame first prefill. It is mixed onto the model alongside
-:class:`alpamayo.flashdrive.base.FlashDriveBaseMixin`, whose `_rollout` driver
+:class:`flashdrive.base.FlashDriveBaseMixin`, whose `_rollout` driver
 calls into these methods when ``streaming=True``.
 """
 
 import torch
 
-from alpamayo.flashdrive.streaming import (
+from flashdrive.streaming import (
     create_streaming_attention_mask_sdpa_v1,
     create_streaming_attention_mask_sdpa_v1p5,
 )

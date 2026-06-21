@@ -177,10 +177,10 @@ def load_paroquant_pretrained(
     from pathlib import Path
 
     if model_cls is None:
-        from alpamayo.models.alpamayo1_5 import Alpamayo1_5
+        from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
         model_cls = Alpamayo1_5
-    from alpamayo.flashdrive import apply_flashdrive
-    from alpamayo.flashdrive.system import patch_for_torch_compile
+    from flashdrive import apply_flashdrive
+    from flashdrive.system import patch_for_torch_compile
     from .rotation_linear import RotateLinearInt4
     from .qmodule import WQLinear
     import paroquant_kernels as _pq_kernels  # noqa: F401 — registers rotation ops

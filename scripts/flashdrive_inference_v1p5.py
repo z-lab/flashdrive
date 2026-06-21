@@ -21,17 +21,16 @@ import logging
 import time
 import torch
 import numpy as np
-import sys
-import alpamayo
-sys.modules["alpamayo1_5"] = alpamayo
+from flashdrive import data_utils
+import alpamayo1_5
 
-from alpamayo import helper
-from alpamayo.models.alpamayo1_5 import Alpamayo1_5
-from alpamayo.flashdrive import apply_flashdrive
-from alpamayo.load_physical_aiavdataset import load_physical_aiavdataset
-from alpamayo.flashdrive.dflash import setup_dflash_for_model
-from alpamayo.flashdrive.quantization import load_paroquant_pretrained
-from alpamayo.flashdrive.system import fuse_expert_projections
+from alpamayo1_5 import helper
+from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
+from flashdrive import apply_flashdrive
+from alpamayo1_5.load_physical_aiavdataset import load_physical_aiavdataset
+from flashdrive.dflash import setup_dflash_for_model
+from flashdrive.quantization import load_paroquant_pretrained
+from flashdrive.system import fuse_expert_projections
 
 logging.basicConfig(
     level=logging.INFO,
@@ -67,7 +66,7 @@ def create_streaming_inputs(
         List of (model_inputs, is_prefill) tuples
     """
     streaming_inputs = []
-    avdi = helper.create_avdi()
+    avdi = data_utils.create_avdi()
     vision_start_token_id = processor.tokenizer.convert_tokens_to_ids("<|vision_start|>")
     vision_end_token_id = processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
 
@@ -99,7 +98,7 @@ def create_streaming_inputs(
         }
         if window_idx > 0:
             streaming_inputs.append(
-                helper.convert_to_streaming_window_v1p5(
+                data_utils.convert_to_streaming_window_v1p5(
                     window=model_inputs, 
                     vision_start_id=vision_start_token_id, 
                     vision_end_id=vision_end_token_id,
@@ -137,7 +136,7 @@ def create_non_streaming_inputs(
         List of (model_inputs, is_prefill) tuples
     """
     non_streaming_inputs = []
-    avdi = helper.create_avdi()
+    avdi = data_utils.create_avdi()
 
     for window_idx in range(num_windows):
         # Calculate t0 for this window

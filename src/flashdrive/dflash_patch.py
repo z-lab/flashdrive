@@ -20,8 +20,8 @@ the compiled prefill/verify/draft/traj-forward primitives, the speculative
 decode loop, and the `_dflash_generate` phase that the shared `_rollout`
 driver dispatches to when ``dflash=True``. It works for both the streaming and
 non-streaming cache lifecycles (provided by
-:class:`alpamayo.flashdrive.streaming_patch.StreamingMixin` and
-:class:`alpamayo.flashdrive.base.FlashDriveBaseMixin`).
+:class:`flashdrive.streaming_patch.StreamingMixin` and
+:class:`flashdrive.base.FlashDriveBaseMixin`).
 """
 
 import logging
@@ -29,12 +29,12 @@ from typing import Any
 
 import torch
 
-from alpamayo.flashdrive.dflash import (
+from flashdrive.dflash import (
     build_target_layer_ids,
     sample_tokens,
     _TrajectoryTokenMask,
 )
-from alpamayo.models.token_utils import replace_padding_after_eos, to_special_token
+from alpamayo1_5.models.token_utils import replace_padding_after_eos, to_special_token
 
 logger = logging.getLogger(__name__)
 

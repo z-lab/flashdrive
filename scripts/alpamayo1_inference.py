@@ -18,18 +18,18 @@
 # It can be used to test the inference pipeline.
 import argparse
 import logging
+import time
 import torch
 import numpy as np
-import sys
-import alpamayo
-sys.modules["alpamayo_r1"] = alpamayo
+from flashdrive import data_utils
+import alpamayo_r1
 
 # Fix the slow Conv3D kernel in torch 2.9
-import alpamayo.flashdrive.system.patches
+import flashdrive.system.patches
 
-from alpamayo.models.alpamayo1 import Alpamayo1
-from alpamayo import helper
-from alpamayo.load_physical_aiavdataset import load_physical_aiavdataset
+from alpamayo_r1.models.alpamayo_r1 import AlpamayoR1 as Alpamayo1
+from alpamayo_r1 import helper
+from alpamayo_r1.load_physical_aiavdataset import load_physical_aiavdataset
 
 
 logging.basicConfig(
@@ -63,7 +63,7 @@ def create_non_streaming_inputs(
         List of (model_inputs, is_prefill) tuples
     """
     non_streaming_inputs = []
-    avdi = helper.create_avdi()
+    avdi = data_utils.create_avdi()
 
     for window_idx in range(num_windows):
         # Calculate t0 for this window
@@ -150,11 +150,21 @@ def alpamayo1_inference(args, model, processor):
     warmup_model(args, model, processor, all_inputs)
 
     minADE_list = []
+    latencies = []
     for i, model_inputs in enumerate(all_inputs[warmup_steps:]):
+        torch.cuda.synchronize()
+        _t0 = time.perf_counter()
         minADE, _ = run_inference(args, model, model_inputs, _logging=True)
+        torch.cuda.synchronize()
+        lat_ms = (time.perf_counter() - _t0) * 1000.0
+        latencies.append(lat_ms)
         minADE_list.append(minADE)
-        logger.info(f"Step {i+1+warmup_steps}/{len(all_inputs)} completed")
+        logger.info(f"Step {i+1+warmup_steps}/{len(all_inputs)} completed | Latency: {lat_ms:.1f} ms")
     logger.info(f"Average MinADE: {np.mean(minADE_list)}")
+    logger.info(
+        f"LATENCY_SUMMARY ms: mean={np.mean(latencies):.1f} median={np.median(latencies):.1f} "
+        f"min={np.min(latencies):.1f} p90={np.percentile(latencies, 90):.1f} n={len(latencies)}"
+    )
 
 
 if __name__ == "__main__":

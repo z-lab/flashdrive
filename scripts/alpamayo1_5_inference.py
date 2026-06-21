@@ -21,16 +21,15 @@ import logging
 import time
 import torch
 import numpy as np
-import sys
-import alpamayo
-sys.modules["alpamayo1_5"] = alpamayo
+from flashdrive import data_utils
+import alpamayo1_5
 
 # Fix the slow Conv3D kernel in torch 2.9
-import alpamayo.flashdrive.system.patches
+import flashdrive.system.patches
 
-from alpamayo.models.alpamayo1_5 import Alpamayo1_5
-from alpamayo import helper
-from alpamayo.load_physical_aiavdataset import load_physical_aiavdataset
+from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
+from alpamayo1_5 import helper
+from alpamayo1_5.load_physical_aiavdataset import load_physical_aiavdataset
 
 
 logging.basicConfig(
@@ -64,7 +63,7 @@ def create_non_streaming_inputs(
         List of (model_inputs, is_prefill) tuples
     """
     non_streaming_inputs = []
-    avdi = helper.create_avdi()
+    avdi = data_utils.create_avdi()
 
     for window_idx in range(num_windows):
         # Calculate t0 for this window
