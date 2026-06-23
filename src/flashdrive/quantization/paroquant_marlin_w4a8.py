@@ -142,7 +142,6 @@ def _wrap_rotate_linears(model, target="vlm"):
 def replace_linears_with_rotate_linear(
     model,
     target="vlm",
-    init_only: bool = True,
     ignore_suffix: tuple[str, ...] = ("lm_head",),
 ):
     layers = _get_alpamayo_layers(model, target)
@@ -166,7 +165,7 @@ def build_marlin_modules(model, target: str = "vlm") -> int:
     and compile-patched). Returns the number of Marlin layers created. Pure quantization
     surgery — no flashdrive dependency.
     """
-    replace_linears_with_rotate_linear(model, target=target, init_only=True)
+    replace_linears_with_rotate_linear(model, target=target)
 
     n_marlin = 0
     for _, mod in model.named_modules():
