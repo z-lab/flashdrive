@@ -14,7 +14,7 @@ from flashdrive._base import FlashDriveBaseMixin
 from flashdrive.streaming import StreamingMixin
 from flashdrive.dflash import DFlashMixin
 from flashdrive.diffusion import apply_diffusion_cache_patch
-from flashdrive.quant_loader import load_paroquant_pretrained
+from flashdrive.quantization import load_paroquant_pretrained
 from alpamayo_r1.models.alpamayo_r1 import AlpamayoR1 as Alpamayo1
 from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
 

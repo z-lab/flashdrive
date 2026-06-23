@@ -15,7 +15,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
     ALL_ATTENTION_FUNCTIONS,
 )
 from transformers.cache_utils import Cache
-from .integration import build_target_layer_ids
+from . import build_target_layer_ids
 
 
 
