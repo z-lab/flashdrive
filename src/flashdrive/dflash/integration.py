@@ -79,7 +79,7 @@ def load_dflash_draft_model(
     if str(dflash_path) not in sys.path:
         sys.path.insert(0, str(dflash_path))
 
-    from .dflash_model import DFlashDraftModel
+    from .draft_model import DFlashDraftModel
 
     logger.info(f"Loading DFlash draft model from {draft_model_name_or_path}")
 

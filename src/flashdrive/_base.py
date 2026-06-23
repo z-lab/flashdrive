@@ -39,7 +39,7 @@ from transformers.generation.logits_process import (
     TopPLogitsWarper,
 )
 
-from flashdrive.system import StaticCache, patch_for_torch_compile
+from flashdrive._patches import StaticCache, patch_for_torch_compile
 from alpamayo1_5.models.token_utils import (
     extract_text_tokens,
     replace_padding_after_eos,

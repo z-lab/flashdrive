@@ -215,3 +215,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local Slurm / benchmarking scratch (not part of the repo)
+slurm-*.out
+*.sbatch
+build_kernels.sh
+scratch/

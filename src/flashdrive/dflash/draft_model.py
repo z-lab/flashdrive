@@ -17,7 +17,7 @@ from transformers.models.qwen3.modeling_qwen3 import (
 from transformers import DynamicCache
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.cache_utils import Cache
-from .utils import build_target_layer_ids
+from .integration import build_target_layer_ids
 
 
 

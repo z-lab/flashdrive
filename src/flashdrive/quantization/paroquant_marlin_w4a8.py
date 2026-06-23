@@ -159,36 +159,14 @@ def replace_linears_with_rotate_linear(
             setattr(parent, child_name, rotate_linear)
 
 
-def load_paroquant_pretrained(
-    save_path: str,
-    base_model_path: str,
-    *,
-    model_cls=None,
-    mode: str = "streaming",
-    device: str = "cuda",
-    dtype: torch.dtype = torch.bfloat16,
-) -> nn.Module:
-    """Load a saved W4A8 model.
+def build_marlin_modules(model, target: str = "vlm") -> int:
+    """Replace ``target`` linears with RotateLinearInt4 + MarlinW4A8Linear (structure only).
 
-    Reconstructs the exact module tree (RotateLinearInt4 + MarlinW4A8Linear
-    for VLM, unfused nn.Linear for expert), then fills in weights from the
-    saved safetensors via ``load_state_dict``.
+    The model is expected to be already prepared by the caller (e.g. flashdrive-applied
+    and compile-patched). Returns the number of Marlin layers created. Pure quantization
+    surgery — no flashdrive dependency.
     """
-    from pathlib import Path
-
-    if model_cls is None:
-        from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
-        model_cls = Alpamayo1_5
-    from flashdrive import apply_flashdrive
-    from flashdrive.system import patch_for_torch_compile
-    from .rotation_linear import RotateLinearInt4
-    from .qmodule import WQLinear
-    import paroquant_kernels as _pq_kernels  # noqa: F401 — registers rotation ops
-
-    model = model_cls.from_pretrained(base_model_path, dtype=dtype)
-    model = apply_flashdrive(model)
-    patch_for_torch_compile(model, mode=mode, fuse_qkv=False, fuse_gate_up=False)
-    replace_linears_with_rotate_linear(model, target="vlm", init_only=True)
+    replace_linears_with_rotate_linear(model, target=target, init_only=True)
 
     n_marlin = 0
     for _, mod in model.named_modules():
@@ -197,8 +175,13 @@ def load_paroquant_pretrained(
             mod.qlinear = MarlinW4A8Linear(wq.in_features, wq.out_features, wq.group_size)
             n_marlin += 1
 
-    _wrap_rotate_linears(model, target="vlm")
-    model._patched_for_compile = True
+    _wrap_rotate_linears(model, target=target)
+    return n_marlin
+
+
+def load_marlin_state_dict(model, save_path: str) -> None:
+    """Fill a Marlin-structured model with weights from a saved checkpoint dir/repo."""
+    from pathlib import Path
 
     save_dir = Path(save_path)
     if not save_dir.is_dir():
@@ -224,7 +207,3 @@ def load_paroquant_pretrained(
     if unexpected:
         logger.warning(f"Unexpected keys ({len(unexpected)}): {unexpected[:5]}")
     del sd
-
-    model = model.to(device)
-    model.eval()
-    return model

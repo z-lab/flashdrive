@@ -1,34 +1,115 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""Streaming inference patch for FlashDrive.
-
-`StreamingMixin` isolates everything specific to multi-frame streaming vision
-inference: parsing per-view frame token ranges, the rolling KV-cache shift
-across frames, streaming cache positions / attention masks, and the one-time
-multi-frame first prefill. It is mixed onto the model alongside
-:class:`flashdrive.base.FlashDriveBaseMixin`, whose `_rollout` driver
-calls into these methods when ``streaming=True``.
-"""
-
 import torch
 
-from flashdrive.streaming import (
-    create_streaming_attention_mask_sdpa_v1,
-    create_streaming_attention_mask_sdpa_v1p5,
-)
+
+def create_streaming_attention_mask_sdpa(
+    batch_size: int,
+    cache_position: torch.Tensor,
+    kv_length: int,
+    vision_start_end_ids_ranges: list[list[tuple[int, int]]],
+    traj_and_text_ids_range: tuple[int, int],
+    valid_length: int,
+    device: torch.device,
+    dtype: torch.dtype = torch.float32,
+    *,
+    extended: bool = False,
+) -> torch.Tensor:
+    """Create the 4D streaming-VLM attention mask for SDPA.
+
+    Query structure: [V0_F3] + [V1_F3] + ... + [Traj+Text]
+    KV structure:    [System] + per-view blocks + [Traj+Text]
+
+    Each view's last frame (F3) attends to the system prompt, all earlier views,
+    its own earlier frames, and causally within its own F3. Traj+Text attends to
+    every view plus causally within itself.
+
+    ``extended`` selects the per-view KV range:
+    - False (v1, Qwen3-VL): tight ranges covering only the frame vision blocks.
+    - True (v1.5, Cosmos): ranges extend back to the previous view's end, so the
+      camera-name / frame-label tokens sitting in the gaps are attended too.
+
+    Visual representation (■ = attend, □ = masked, ◣ = causal):
+
+                  KV: | Sys | V0_block  | V1_block  | V2_block  | V3_block  | Traj+Text |
+    Query:           |     | F0 F1 F2 F3| F0 F1 F2 F3| F0 F1 F2 F3| F0 F1 F2 F3|           |
+    -----------------|-----|-----------|-----------|-----------|-----------|-----------|
+    V0_F3            |  ■  |  ■  ■  ■ ◣ |  □  □  □  □|  □  □  □  □|  □  □  □  □|     □     |
+    V3_F3            |  ■  |  ■  ■  ■  ■|  ■  ■  ■  ■|  ■  ■  ■  ■|  ■  ■  ■ ◣ |     □     |
+    Traj+Text        |  ■  |  ■  ■  ■  ■|  ■  ■  ■  ■|  ■  ■  ■  ■|  ■  ■  ■  ■|     ◣     |
+    """
+    num_views = len(vision_start_end_ids_ranges)
+    query_length = cache_position.shape[0]
+
+    min_val = torch.finfo(dtype).min
+    attention_mask = torch.full(
+        (batch_size, 1, query_length, kv_length),
+        min_val,
+        dtype=dtype,
+        device=device,
+    )
+
+    # Per-view KV ranges: extended pulls the start back to the prior view's end
+    # (capturing camera/frame-label tokens); tight uses the view's own frames.
+    view_ranges = []
+    for view_idx in range(num_views):
+        if extended:
+            view_start = (
+                vision_start_end_ids_ranges[0][0][0]
+                if view_idx == 0
+                else vision_start_end_ids_ranges[view_idx - 1][-1][1]
+            )
+        else:
+            view_start = vision_start_end_ids_ranges[view_idx][0][0]
+        view_end = vision_start_end_ids_ranges[view_idx][-1][1]
+        view_ranges.append((view_start, view_end))
+
+    system_end = view_ranges[0][0]
+
+    q_offset = 0
+    query_view_mapping = []
+    for view_idx in range(num_views):
+        last_frame_start, last_frame_end = vision_start_end_ids_ranges[view_idx][-1]
+        frame_length = last_frame_end - last_frame_start
+        query_view_mapping.append((q_offset, q_offset + frame_length, view_idx, False, last_frame_start))
+        q_offset += frame_length
+
+    traj_start_kv, traj_end_kv = traj_and_text_ids_range
+    traj_length = traj_end_kv - traj_start_kv
+    query_view_mapping.append((q_offset, q_offset + traj_length, num_views, True, traj_start_kv))
+
+    for q_start, q_end, view_idx, is_traj_text, frame_start_kv in query_view_mapping:
+        region_length = q_end - q_start
+        attention_mask[:, :, q_start:q_end, :system_end] = 0
+
+        if is_traj_text:
+            for v_idx in range(num_views):
+                v_start, v_end = view_ranges[v_idx]
+                attention_mask[:, :, q_start:q_end, v_start:v_end] = 0
+        else:
+            for prev_idx in range(view_idx):
+                prev_start, prev_end = view_ranges[prev_idx]
+                attention_mask[:, :, q_start:q_end, prev_start:prev_end] = 0
+            if extended:
+                own_start = view_ranges[view_idx][0]
+                attention_mask[:, :, q_start:q_end, own_start:frame_start_kv] = 0
+            else:
+                for frame_idx in range(len(vision_start_end_ids_ranges[view_idx]) - 1):
+                    f_start, f_end = vision_start_end_ids_ranges[view_idx][frame_idx]
+                    attention_mask[:, :, q_start:q_end, f_start:f_end] = 0
+
+        # Causal within the query region's own F3 (or traj) block.
+        q_indices = torch.arange(region_length, device=device).unsqueeze(1)
+        kv_indices = torch.arange(region_length, device=device).unsqueeze(0)
+        causal_mask = kv_indices <= q_indices
+        attention_mask[:, :, q_start:q_end, frame_start_kv:frame_start_kv + region_length] = torch.where(
+            causal_mask.unsqueeze(0).unsqueeze(0),
+            torch.tensor(0.0, dtype=dtype, device=device),
+            torch.tensor(min_val, dtype=dtype, device=device),
+        )
+
+    if valid_length < kv_length:
+        attention_mask[:, :, :, valid_length:] = min_val
+
+    return attention_mask
 
 
 class StreamingMixin:
@@ -104,12 +185,6 @@ class StreamingMixin:
             )
             return torch.cat(cache_position, dim=0)
 
-    # Per-model-version streaming attention-mask builders.
-    _STREAMING_MASK_BUILDERS = {
-        "v1": create_streaming_attention_mask_sdpa_v1,
-        "v1p5": create_streaming_attention_mask_sdpa_v1p5,
-    }
-
     def _ensure_streaming_attention_mask(
         self,
         cache_position: torch.Tensor,
@@ -118,8 +193,9 @@ class StreamingMixin:
     ) -> torch.Tensor:
         """Build (and cache) the streaming attention mask for the active model version."""
         if self._cached_streaming_attention_mask is None:
-            build_mask = self._STREAMING_MASK_BUILDERS[self.model_version]
-            self._cached_streaming_attention_mask = build_mask(
+            # v1.5 (Cosmos) uses extended view ranges (camera/frame-label tokens);
+            # v1 (Qwen3-VL) uses tight per-frame ranges.
+            self._cached_streaming_attention_mask = create_streaming_attention_mask_sdpa(
                 batch_size=1,
                 cache_position=cache_position,
                 kv_length=self.max_cache_len,
@@ -128,6 +204,7 @@ class StreamingMixin:
                 valid_length=self.prefill_seq_length,
                 device=device,
                 dtype=dtype,
+                extended=(self.model_version == "v1p5"),
             )
         return self._cached_streaming_attention_mask
 

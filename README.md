@@ -65,31 +65,24 @@ pip install -e ".[cu13]"
 
 ### 💻 Inference
 
-Baseline inference (Alpamayo 1.5):
+Baseline inference (no FlashDrive, via `--baseline`); pass `--version v1` for Alpamayo 1:
 ```bash
-python scripts/alpamayo1_5_inference.py --model_path nvidia/Alpamayo-1.5-10B
-```
-
-Baseline inference (Alpamayo 1):
-```bash
-python scripts/alpamayo1_inference.py --model_path nvidia/Alpamayo-R1-10B
+python examples/inference.py --baseline --version v1p5 --model_path nvidia/Alpamayo-1.5-10B
 ```
 
 FlashDrive inference (Alpamayo 1.5):
 ```bash
-python scripts/flashdrive_inference_v1p5.py \
-    --model_path z-lab/Alpamayo-1.5-10B-finetuned \
-    --draft_model_path z-lab/Alpamayo-1.5-DFlash \
-    --quantized_model_path z-lab/Alpamayo-1.5-10B-finetuned-PARO
+python examples/inference.py --version v1p5
 ```
 
 FlashDrive inference (Alpamayo 1):
 ```bash
-python scripts/flashdrive_inference_v1.py \
-    --model_path z-lab/Alpamayo-R1-10B-finetuned \
-    --draft_model_path z-lab/Alpamayo-R1-DFlash \
-    --quantized_model_path z-lab/Alpamayo-R1-10B-finetuned-PARO
+python examples/inference.py --version v1
 ```
+
+The per-version checkpoints (`--model_path`, `--draft_model_path`,
+`--quantized_model_path`) default to the z-lab finetuned/DFlash/PARO releases and
+can be overridden on the command line.
 
 ### 📊 Performance
 We evaluate FlashDrive on Alpamayo 1.5 running on an RTX PRO 6000. Every stage of the pipeline contributes to the overall speedup; no single optimization would have been sufficient on its own. With FlashDrive, latency drops further to 159ms, a 4.5× speedup, while ADE even improves.
