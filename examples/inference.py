@@ -11,6 +11,9 @@ import torch
 
 from flashdrive import apply_flashdrive, data_utils, load_paroquant_pretrained
 from flashdrive.dflash import setup_dflash_for_model
+# Imports flashdrive._patches for fuse_expert_projections and, as a side effect, the
+# torch 2.9 Conv3D fix used by the baseline path too.
+from flashdrive._patches import fuse_expert_projections
 
 logging.basicConfig(
     level=logging.INFO,
@@ -204,6 +207,7 @@ def build_model(args):
             mode="streaming" if not args.disable_streaming else "non-streaming",
             device=args.device,
         )
+        fuse_expert_projections(model)
 
     if not args.disable_dflash:
         setup_dflash_for_model(model, args.draft_model_path)
