@@ -1,21 +1,24 @@
+import logging
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import transformers.models.qwen3_vl.modeling_qwen3_vl as qwen3vl
 import transformers.cache_utils as cache_utils
-from transformers.utils import is_torchdynamo_compiling
+import transformers.models.qwen3_vl.modeling_qwen3_vl as qwen3vl
+from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.masking_utils import create_causal_mask
 from transformers.modeling_outputs import BaseModelOutputWithPast
-from transformers.models.qwen3_vl.modeling_qwen3_vl import apply_rotary_pos_emb_vision
-from transformers.models.qwen3_vl.modeling_qwen3_vl import rotate_half, apply_rotary_pos_emb
-from transformers.integrations.sdpa_attention import sdpa_attention_forward
-import logging
+from transformers.models.qwen3_vl.modeling_qwen3_vl import (
+    apply_rotary_pos_emb,
+    apply_rotary_pos_emb_vision,
+    rotate_half,
+)
+from transformers.utils import is_torchdynamo_compiling
 
 logger = logging.getLogger(__name__)
 
 
 class StaticLayer(cache_utils.CacheLayerMixin):
-
     def __init__(self, max_cache_len, max_batch_size=1):
         super().__init__()
         self.max_cache_len = max_cache_len
@@ -79,7 +82,9 @@ class StaticLayer(cache_utils.CacheLayerMixin):
 
         cache_position = cache_kwargs.get("cache_position") if cache_kwargs is not None else None
         cache_position = (
-            cache_position if cache_position is not None else torch.arange(key_states.shape[-2], device=self.device)
+            cache_position
+            if cache_position is not None
+            else torch.arange(key_states.shape[-2], device=self.device)
         )
 
         # Update the cache
@@ -128,7 +133,9 @@ class StaticCache(cache_utils.Cache):
             layer = StaticLayer(max_cache_len=max_cache_len, max_batch_size=max_batch_size)
             layers.append(layer)
 
-        super().__init__(layers=layers, offloading=offloading, offload_only_non_sliding=offload_only_non_sliding)
+        super().__init__(
+            layers=layers, offloading=offloading, offload_only_non_sliding=offload_only_non_sliding
+        )
 
     def expand_batch(self):
         """Copy batch 0's KV to all batch slots. Call before multi-sample decode."""
@@ -139,13 +146,13 @@ class StaticCache(cache_utils.Cache):
 
 class QKVLinear(nn.Module):
     """Fused Query-Key-Value projection for multi-head attention.
-    
+
     Instead of three separate linear layers (q_proj, k_proj, v_proj),
     this combines them into a single projection:
-    
+
         [Q, K, V] = x @ W^T  where W = [W_q; W_k; W_v]
     """
-    
+
     def __init__(
         self,
         hidden_size,
@@ -155,12 +162,12 @@ class QKVLinear(nn.Module):
         bias=False,
     ):
         """Initialize fused QKV projection.
-        
+
         Args:
             hidden_size: Input embedding dimension.
             head_size: Dimension per attention head.
             total_num_heads: Number of query heads.
-            total_num_kv_heads: Number of key/value heads (for GQA). 
+            total_num_kv_heads: Number of key/value heads (for GQA).
                                Defaults to total_num_heads.
             bias: Whether to include bias terms.
         """
@@ -182,10 +189,10 @@ class QKVLinear(nn.Module):
 
     def forward(self, x):
         """Project input to Q, K, V tensors.
-        
+
         Args:
             x: Input tensor [B, L, hidden_size].
-            
+
         Returns:
             q: Query tensor [B, num_heads, L, head_size].
             k: Key tensor [B, num_kv_heads, L, head_size].
@@ -195,7 +202,7 @@ class QKVLinear(nn.Module):
             raise ValueError(f"QKVLinear expects 3D input [B, L, D], got {x.shape}")
 
         bsz, seqlen, _ = x.shape
-        
+
         # Single fused projection
         out = F.linear(x, self.weight, self.bias)
 
@@ -207,21 +214,21 @@ class QKVLinear(nn.Module):
         q = out[:, : self.num_heads]
         k = out[:, self.num_heads : self.num_heads + self.num_kv_heads]
         v = out[:, self.num_heads + self.num_kv_heads :]
-        
+
         return q, k, v
 
 
 class MergedColumnLinear(nn.Module):
     """Fused column-parallel linear layer for MLP.
-    
+
     Combines multiple linear projections (e.g., gate and up in SwiGLU)
     into a single matrix multiplication:
-    
+
         [gate, up] = x @ W^T  where W = [W_gate; W_up]
-    
+
     The outputs are split along the last dimension.
     """
-    
+
     def __init__(
         self,
         input_size,
@@ -229,7 +236,7 @@ class MergedColumnLinear(nn.Module):
         bias=False,
     ):
         """Initialize merged linear layer.
-        
+
         Args:
             input_size: Input dimension.
             output_sizes: List of output dimensions for each split.
@@ -238,7 +245,7 @@ class MergedColumnLinear(nn.Module):
         super().__init__()
         self.input_size = input_size
         self.output_sizes = list(output_sizes)
-        
+
         output_size = sum(self.output_sizes)
         self.weight = nn.Parameter(torch.empty(output_size, input_size))
         if bias:
@@ -248,23 +255,21 @@ class MergedColumnLinear(nn.Module):
 
     def forward(self, x):
         """Project and split input.
-        
+
         Args:
             x: Input tensor [..., input_size].
-            
+
         Returns:
             Tuple of tensors, one for each output_size.
         """
         out = F.linear(x, self.weight, self.bias)
         return torch.split(out, self.output_sizes, dim=-1)
-        
+
 
 class Qwen3VLVisionPatchEmbed(qwen3vl.Qwen3VLVisionPatchEmbed):
     def __init__(self, config):
         nn.Module.__init__(self)
-        self.in_features = (
-            config.in_channels * config.temporal_patch_size * config.patch_size**2
-        )
+        self.in_features = config.in_channels * config.temporal_patch_size * config.patch_size**2
         self.proj = nn.Linear(self.in_features, config.hidden_size, bias=True)
 
         # Hook to convert Conv3d weights [out, in, t, h, w] -> Linear [out, in*t*h*w]
@@ -316,7 +321,7 @@ class Qwen3VLVisionBlock(qwen3vl.Qwen3VLVisionBlock):
         rotary_pos_emb=None,
         position_embeddings=None,
         **kwargs,
-    ): 
+    ):
         attn_output = self.attn(
             self.norm1(hidden_states),
             cu_seqlens=cu_seqlens,
@@ -356,7 +361,7 @@ class Qwen3VLVisionModel(qwen3vl.Qwen3VLVisionModel):
             hidden_states = block(
                 hidden_states,
                 cu_seqlens=self._cached_cu_seqlens,
-                position_embeddings=self._cached_position_embeddings
+                position_embeddings=self._cached_position_embeddings,
             )
             if layer_idx in self.deepstack_visual_indexes:
                 merger_idx = self.deepstack_visual_indexes.index(layer_idx)
@@ -417,7 +422,9 @@ class Qwen3VLTextAttention(qwen3vl.Qwen3VLTextAttention):
             key_states = self.k_norm(key_states.transpose(1, 2)).transpose(1, 2)
         else:
             # Original separate q/k/v projections
-            query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+            query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape)).transpose(
+                1, 2
+            )
             key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
             value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
@@ -425,13 +432,13 @@ class Qwen3VLTextAttention(qwen3vl.Qwen3VLTextAttention):
 
         if self.mode == "streaming":
             cos_q, sin_q = cos[:, cache_position, :], sin[:, cache_position, :]
-        
+
         if self.mode == "non_streaming":
             query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
         # Store the un-roped keys and values in cache
         if past_key_values is not None:
-            cache_kwargs = {'cache_position': cache_position}
+            cache_kwargs = {"cache_position": cache_position}
             key_states, value_states = past_key_values.update(
                 key_states, value_states, self.layer_idx, cache_kwargs
             )
@@ -482,7 +489,6 @@ class Qwen3VLTextMLP(qwen3vl.Qwen3VLTextMLP):
 
 
 class Qwen3VLTextModel(qwen3vl.Qwen3VLTextModel):
-
     def set_capture_layer_ids(self, layer_ids: list[int] | None):
         """Configure which layer hidden states to capture during forward.
 
@@ -518,7 +524,7 @@ class Qwen3VLTextModel(qwen3vl.Qwen3VLTextModel):
     ):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
-        
+
         position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
         position_ids = position_ids[0]
 
@@ -540,7 +546,7 @@ class Qwen3VLTextModel(qwen3vl.Qwen3VLTextModel):
 
         hidden_states = inputs_embeds
         captured: list[torch.Tensor] = []
-        _do_capture = hasattr(self, '_capture_layer_ids') and self._capture_layer_ids is not None
+        _do_capture = hasattr(self, "_capture_layer_ids") and self._capture_layer_ids is not None
         for layer_idx, decoder_layer in enumerate(self.layers):
             hidden_states = decoder_layer(
                 hidden_states,
@@ -565,9 +571,11 @@ class Qwen3VLTextModel(qwen3vl.Qwen3VLTextModel):
             self._last_captured_hidden_states = tuple(captured)
 
         return BaseModelOutputWithPast(
-            last_hidden_state=self.norm(hidden_states), past_key_values=past_key_values,
+            last_hidden_state=self.norm(hidden_states),
+            past_key_values=past_key_values,
             hidden_states=tuple(captured) if captured else None,
         )
+
 
 _PATCHED_CLASSES = {
     "Qwen3VLVisionModel": Qwen3VLVisionModel,
@@ -612,7 +620,12 @@ def _replace_module(
 
         old_module = old_module.to("cpu")
         new_module.load_state_dict(old_module.state_dict(), assign=True)
-    elif new_class in (Qwen3VLVisionModel, Qwen3VLVisionBlock, Qwen3VLVisionAttention, Qwen3VLTextModel):
+    elif new_class in (
+        Qwen3VLVisionModel,
+        Qwen3VLVisionBlock,
+        Qwen3VLVisionAttention,
+        Qwen3VLTextModel,
+    ):
         old_module.__class__ = new_class
         return
     else:
@@ -660,17 +673,19 @@ def fuse_expert_projections(model, mode: str = "streaming"):
             device, dtype = attn.q_proj.weight.device, attn.q_proj.weight.dtype
             new_attn = Qwen3VLTextAttention(config, layer_idx, mode=mode, fuse_qkv=True)
             new_attn.o_proj = attn.o_proj
-            if hasattr(attn, "q_norm"): new_attn.q_norm = attn.q_norm
-            if hasattr(attn, "k_norm"): new_attn.k_norm = attn.k_norm
+            if hasattr(attn, "q_norm"):
+                new_attn.q_norm = attn.q_norm
+            if hasattr(attn, "k_norm"):
+                new_attn.k_norm = attn.k_norm
             with torch.no_grad():
                 q_s, k_s = attn.q_proj.weight.shape[0], attn.k_proj.weight.shape[0]
                 new_attn.qkv_proj.weight[:q_s].copy_(attn.q_proj.weight)
-                new_attn.qkv_proj.weight[q_s:q_s+k_s].copy_(attn.k_proj.weight)
-                new_attn.qkv_proj.weight[q_s+k_s:].copy_(attn.v_proj.weight)
+                new_attn.qkv_proj.weight[q_s : q_s + k_s].copy_(attn.k_proj.weight)
+                new_attn.qkv_proj.weight[q_s + k_s :].copy_(attn.v_proj.weight)
                 if new_attn.qkv_proj.bias is not None:
                     new_attn.qkv_proj.bias[:q_s].copy_(attn.q_proj.bias)
-                    new_attn.qkv_proj.bias[q_s:q_s+k_s].copy_(attn.k_proj.bias)
-                    new_attn.qkv_proj.bias[q_s+k_s:].copy_(attn.v_proj.bias)
+                    new_attn.qkv_proj.bias[q_s : q_s + k_s].copy_(attn.k_proj.bias)
+                    new_attn.qkv_proj.bias[q_s + k_s :].copy_(attn.v_proj.bias)
             layer.self_attn = new_attn.to(device=device, dtype=dtype)
             n_attn += 1
 
@@ -679,6 +694,7 @@ def fuse_expert_projections(model, mode: str = "streaming"):
             config = mlp.config if hasattr(mlp, "config") else getattr(layer, "config", None)
             if config is None:
                 from types import SimpleNamespace
+
                 config = SimpleNamespace(
                     hidden_size=mlp.gate_proj.in_features,
                     intermediate_size=mlp.gate_proj.out_features,

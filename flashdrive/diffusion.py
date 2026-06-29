@@ -25,9 +25,7 @@ def _euler_with_cache(
 ):
     """Euler integration that reuses the cached velocity on ``cache_steps``."""
     x = noise
-    time_steps = torch.linspace(
-        0.0, 1.0, inference_step + 1, device=device, dtype=torch.bfloat16
-    )
+    time_steps = torch.linspace(0.0, 1.0, inference_step + 1, device=device, dtype=torch.bfloat16)
     n_dim = len(self.x_dims)
     if return_all_steps:
         all_steps = [x]
@@ -69,9 +67,9 @@ def apply_diffusion_cache_patch(diffusion_cls) -> None:
             batch_size = kwargs.get("batch_size")
             noise = kwargs.get("noise")
             if noise is None:
-                noise = torch.randn(
-                    batch_size, *self.x_dims, device=device
-                ) * kwargs.get("temperature", 1.0)
+                noise = torch.randn(batch_size, *self.x_dims, device=device) * kwargs.get(
+                    "temperature", 1.0
+                )
             return self._euler_with_cache(
                 noise=noise,
                 batch_size=batch_size,

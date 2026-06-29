@@ -12,6 +12,7 @@ import torch
 def create_avdi(cache_dir=None):
     """Create a PhysicalAIAVDatasetInterface."""
     import physical_ai_av
+
     return physical_ai_av.PhysicalAIAVDatasetInterface(cache_dir=cache_dir)
 
 
@@ -41,8 +42,7 @@ def convert_to_streaming_window(
 
     # Last frame index per view (e.g. 3, 7, 11, 15 for 4 views x 4 frames).
     keep_indices = [
-        view_idx * num_frames_per_view + (num_frames_per_view - 1)
-        for view_idx in range(num_views)
+        view_idx * num_frames_per_view + (num_frames_per_view - 1) for view_idx in range(num_views)
     ]
 
     keep_mask = torch.zeros(input_ids.shape[0], dtype=torch.bool)
@@ -55,9 +55,9 @@ def convert_to_streaming_window(
     patch_cumsum = [0]
     for p in patches_per_image:
         patch_cumsum.append(patch_cumsum[-1] + p)
-    kept_pixel_values = torch.cat([
-        pixel_values[patch_cumsum[i]:patch_cumsum[i + 1]] for i in keep_indices
-    ])
+    kept_pixel_values = torch.cat(
+        [pixel_values[patch_cumsum[i] : patch_cumsum[i + 1]] for i in keep_indices]
+    )
     kept_grid = image_grid_thw[keep_indices]
 
     new_tokenized = {

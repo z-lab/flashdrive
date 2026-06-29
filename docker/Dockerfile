@@ -18,16 +18,15 @@ WORKDIR /workspace/flashdrive
 COPY pyproject.toml uv.lock ./
 RUN uv venv --python 3.12 && uv sync --frozen --no-install-project
 
-# Copy source and install project. flash-attn and paroquant (the rotation CUDA
-# kernel, JIT-built on first use) are installed out-of-band, alongside the other
-# build-heavy GPU deps that aren't carried in the lock.
+# Copy source and install project. paroquant (the rotation CUDA kernel, JIT-built on
+# first use) is a locked dep installed by uv sync; only flash-attn stays out-of-band
+# (it needs --no-build-isolation).
 COPY . .
 RUN uv sync --frozen && \
-    uv pip install flash-attn --no-build-isolation && \
-    uv pip install paroquant==0.1.15
+    uv pip install flash-attn --no-build-isolation
 
 ENV PATH="/workspace/flashdrive/.venv/bin:$PATH"
 ENV VIRTUAL_ENV="/workspace/flashdrive/.venv"
 
 ENTRYPOINT ["python"]
-CMD ["scripts/flashdrive_inference_v1p5.py"]
+CMD ["scripts/infer.py", "--version", "v1p5"]

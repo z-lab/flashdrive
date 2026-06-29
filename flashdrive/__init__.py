@@ -10,13 +10,14 @@ ahead of the original class in the MRO. Each feature lives in its own module:
 * :class:`flashdrive.dflash.DFlashMixin` — speculative decoding
 """
 
+from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
+from alpamayo_r1.models.alpamayo_r1 import AlpamayoR1 as Alpamayo1
+
 from flashdrive._base import FlashDriveBaseMixin
-from flashdrive.streaming import StreamingMixin
 from flashdrive.dflash import DFlashMixin
 from flashdrive.diffusion import apply_diffusion_cache_patch
 from flashdrive.quantization import load_paroquant_pretrained
-from alpamayo_r1.models.alpamayo_r1 import AlpamayoR1 as Alpamayo1
-from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
+from flashdrive.streaming import StreamingMixin
 
 
 class FlashDriveMixin(FlashDriveBaseMixin, StreamingMixin, DFlashMixin):
@@ -29,7 +30,8 @@ class FlashDriveMixin(FlashDriveBaseMixin, StreamingMixin, DFlashMixin):
 
 
 def apply_flashdrive(
-    model, *,
+    model,
+    *,
     num_views=4,
     num_frames_per_view=4,
 ):

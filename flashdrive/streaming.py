@@ -69,7 +69,9 @@ def create_streaming_attention_mask_sdpa(
     for view_idx in range(num_views):
         last_frame_start, last_frame_end = vision_start_end_ids_ranges[view_idx][-1]
         frame_length = last_frame_end - last_frame_start
-        query_view_mapping.append((q_offset, q_offset + frame_length, view_idx, False, last_frame_start))
+        query_view_mapping.append(
+            (q_offset, q_offset + frame_length, view_idx, False, last_frame_start)
+        )
         q_offset += frame_length
 
     traj_start_kv, traj_end_kv = traj_and_text_ids_range
@@ -100,10 +102,12 @@ def create_streaming_attention_mask_sdpa(
         q_indices = torch.arange(region_length, device=device).unsqueeze(1)
         kv_indices = torch.arange(region_length, device=device).unsqueeze(0)
         causal_mask = kv_indices <= q_indices
-        attention_mask[:, :, q_start:q_end, frame_start_kv:frame_start_kv + region_length] = torch.where(
-            causal_mask.unsqueeze(0).unsqueeze(0),
-            torch.tensor(0.0, dtype=dtype, device=device),
-            torch.tensor(min_val, dtype=dtype, device=device),
+        attention_mask[:, :, q_start:q_end, frame_start_kv : frame_start_kv + region_length] = (
+            torch.where(
+                causal_mask.unsqueeze(0).unsqueeze(0),
+                torch.tensor(0.0, dtype=dtype, device=device),
+                torch.tensor(min_val, dtype=dtype, device=device),
+            )
         )
 
     if valid_length < kv_length:
@@ -132,8 +136,8 @@ class StreamingMixin:
         vision_start_token_id = self.tokenizer.encode(vision_start_token)[0]
         vision_end_token_id = self.tokenizer.encode(vision_end_token)[0]
 
-        vision_start_token_mask = (input_ids == vision_start_token_id)
-        vision_end_token_mask = (input_ids == vision_end_token_id)
+        vision_start_token_mask = input_ids == vision_start_token_id
+        vision_end_token_mask = input_ids == vision_end_token_id
 
         all_vision_start_token_ids = torch.where(vision_start_token_mask)[1]
         all_vision_end_token_ids = torch.where(vision_end_token_mask)[1]
@@ -142,7 +146,9 @@ class StreamingMixin:
             zip(all_vision_start_token_ids, all_vision_end_token_ids)
         ):
             view_idx = frame_idx // self.num_frames_per_view
-            vision_start_end_ids_ranges[view_idx].append((vision_start.item(), vision_end.item() + 1))
+            vision_start_end_ids_ranges[view_idx].append(
+                (vision_start.item(), vision_end.item() + 1)
+            )
             image_token_ids_ranges[view_idx].append((vision_start.item() + 1, vision_end.item()))
 
         last_vision_end_id = all_vision_end_token_ids[-1]
@@ -217,7 +223,9 @@ class StreamingMixin:
         device: torch.device,
     ):
 
-        image_embeds, deepstack_image_embeds = self.vlm.model.visual(pixel_values, grid_thw=image_grid_thw)
+        image_embeds, deepstack_image_embeds = self.vlm.model.visual(
+            pixel_values, grid_thw=image_grid_thw
+        )
         position_ids, rope_deltas = self.vlm.model.get_rope_index(
             input_ids, image_grid_thw, None, None
         )
@@ -230,11 +238,9 @@ class StreamingMixin:
             padding_pos = last_pos + torch.arange(1, padding_length + 1, device=device)
             position_ids = torch.cat([position_ids, padding_pos], dim=-1)
 
-        (
-            vision_start_end_ids_ranges,
-            image_token_ids_ranges,
-            traj_and_text_ids_range
-        ) = self._retrieve_streaming_inputs(input_ids[:1])
+        (vision_start_end_ids_ranges, image_token_ids_ranges, traj_and_text_ids_range) = (
+            self._retrieve_streaming_inputs(input_ids[:1])
+        )
         cache_position = self._create_cache_position().to(device)
 
         self._cached_position_ids = position_ids

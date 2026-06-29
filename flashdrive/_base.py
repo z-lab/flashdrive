@@ -16,6 +16,12 @@ from typing import Any
 import einops
 import numpy as np
 import torch
+from alpamayo1_5.models.alpamayo1_5 import ExpertLogitsProcessor
+from alpamayo1_5.models.token_utils import (
+    extract_text_tokens,
+    replace_padding_after_eos,
+    to_special_token,
+)
 from transformers.generation.logits_process import (
     LogitsProcessorList,
     TemperatureLogitsWarper,
@@ -24,12 +30,6 @@ from transformers.generation.logits_process import (
 )
 
 from flashdrive._patches import StaticCache, patch_for_torch_compile
-from alpamayo1_5.models.token_utils import (
-    extract_text_tokens,
-    replace_padding_after_eos,
-    to_special_token,
-)
-from alpamayo1_5.models.alpamayo1_5 import ExpertLogitsProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -138,9 +138,9 @@ class FlashDriveBaseMixin:
             return fn()
         if not hasattr(self, compiled_attr):
             fn()  # Warmup
-            setattr(self, compiled_attr, torch.compile(
-                fn, mode=self._torch_compile, fullgraph=True
-            ))
+            setattr(
+                self, compiled_attr, torch.compile(fn, mode=self._torch_compile, fullgraph=True)
+            )
         torch.compiler.cudagraph_mark_step_begin()
         return getattr(self, compiled_attr)()
 
@@ -212,7 +212,9 @@ class FlashDriveBaseMixin:
         boolean mask the language-model forward reuses as ``visual_pos_masks``.
         """
         inputs_embeds = self.vlm.model.get_input_embeddings()(input_ids)
-        image_mask = (input_ids == self.vlm.config.image_token_id).unsqueeze(-1).expand_as(inputs_embeds)
+        image_mask = (
+            (input_ids == self.vlm.config.image_token_id).unsqueeze(-1).expand_as(inputs_embeds)
+        )
         inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
         return inputs_embeds, image_mask
 
@@ -225,12 +227,17 @@ class FlashDriveBaseMixin:
             def encode_fn():
                 pixels = b["pixel_values"].type(self.vlm.model.visual.dtype)
                 return self.vlm.model.visual(pixels, grid_thw=b["image_grid_thw"])
+
             return encode_fn
 
-        return self._compiled_step("encode", {
-            "pixel_values": pixel_values,
-            "image_grid_thw": image_grid_thw,
-        }, make_fn)
+        return self._compiled_step(
+            "encode",
+            {
+                "pixel_values": pixel_values,
+                "image_grid_thw": image_grid_thw,
+            },
+            make_fn,
+        )
 
     def _prefill(
         self,
@@ -254,16 +261,21 @@ class FlashDriveBaseMixin:
                     use_cache=True,
                 ).last_hidden_state[:, -1]
                 return self.vlm.lm_head(hidden)
+
             return prefill_fn
 
-        return self._compiled_step("prefill", {
-            "inputs_embeds": inputs_embeds,
-            "position_ids": position_ids,
-            "cache_position": cache_position,
-            "visual_pos_masks": visual_pos_masks,
-            "deepstack_embeds": deepstack_image_embeds,
-            "streaming_mask": streaming_attention_mask,
-        }, make_fn)
+        return self._compiled_step(
+            "prefill",
+            {
+                "inputs_embeds": inputs_embeds,
+                "position_ids": position_ids,
+                "cache_position": cache_position,
+                "visual_pos_masks": visual_pos_masks,
+                "deepstack_embeds": deepstack_image_embeds,
+                "streaming_mask": streaming_attention_mask,
+            },
+            make_fn,
+        )
 
     def _decode(
         self,
@@ -282,13 +294,18 @@ class FlashDriveBaseMixin:
                     use_cache=True,
                 ).last_hidden_state[:, -1]
                 return self.vlm.lm_head(hidden)
+
             return decode_fn
 
-        return self._compiled_step(f"decode_{mode}", {
-            "input_ids": input_ids,
-            "position_ids": position_ids,
-            "cache_position": cache_position,
-        }, make_fn)
+        return self._compiled_step(
+            f"decode_{mode}",
+            {
+                "input_ids": input_ids,
+                "position_ids": position_ids,
+                "cache_position": cache_position,
+            },
+            make_fn,
+        )
 
     def _action(
         self,
@@ -305,9 +322,16 @@ class FlashDriveBaseMixin:
         # outside _compiled_step's input buffers; the closure captures it once.
         noise_attr = f"_action_noise_{mode}"
         if not hasattr(self, noise_attr):
-            setattr(self, noise_attr, torch.empty(
-                total_samples, *self.action_space.get_action_space_dims(), device=device, dtype=torch.bfloat16
-            ))
+            setattr(
+                self,
+                noise_attr,
+                torch.empty(
+                    total_samples,
+                    *self.action_space.get_action_space_dims(),
+                    device=device,
+                    dtype=torch.bfloat16,
+                ),
+            )
         action_noise = getattr(self, noise_attr)
 
         def make_fn(b):
@@ -339,15 +363,20 @@ class FlashDriveBaseMixin:
                     return_all_steps=False,
                     **(diffusion_kwargs or {}),
                 )
+
             return action_fn
 
         action_noise.normal_()
 
-        return self._compiled_step(f"action_{mode}", {
-            "position_ids": position_ids,
-            "attention_mask": attention_mask,
-            "cache_position": cache_position,
-        }, make_fn)
+        return self._compiled_step(
+            f"action_{mode}",
+            {
+                "position_ids": position_ids,
+                "attention_mask": attention_mask,
+                "cache_position": cache_position,
+            },
+            make_fn,
+        )
 
     # =========================== Shared rollout phases ===========================
 
@@ -412,7 +441,9 @@ class FlashDriveBaseMixin:
         device: torch.device,
     ):
         """Action-expert diffusion sampling + trajectory formatting (shared tail)."""
-        indices = torch.arange(self._past_key_values.max_cache_len, device=device).expand(num_samples, -1)
+        indices = torch.arange(self._past_key_values.max_cache_len, device=device).expand(
+            num_samples, -1
+        )
         is_prompt = indices < action_start_pos[:, None]
         is_action = (indices >= cur_pos) & (indices < cur_pos + self.num_action_tokens)
         attention_mask = torch.where(

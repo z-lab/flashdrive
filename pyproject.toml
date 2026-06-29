@@ -15,6 +15,9 @@ dependencies = [
   "transformers==4.57.1",
   "vllm==0.16.0",
   "hf_transfer==0.1.9",
+  # Rotation CUDA kernel for W4A8 (registers torch.ops.rotation.rotate, JIT-built
+  # on first use). Pure-Python wheel, so it installs via uv sync.
+  "paroquant==0.1.15",
 ]
 
 [build-system]
@@ -22,25 +25,11 @@ requires = ["setuptools>=75.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-where = ["src"]
 include = ["flashdrive*"]
 
 [project.optional-dependencies]
-# Default CUDA 12.8 target (mirrors main dependencies). Exists primarily so uv
-# can resolve this as a separate path from cu13; pip users don't need to pick this.
-cu12 = [
-  "torch==2.9.1",
-  "torchvision>=0.24.0",
-  "vllm==0.16.0",
-]
-# Only needed for Blackwell GPUs running CUDA 13 (e.g. RTX 5090).
-# Install with: pip install -e ".[cu13]"  (or: uv sync --extra cu13)
-cu13 = [
-  "torch @ https://download.pytorch.org/whl/cu130/torch-2.9.1%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl",
-  "torchvision @ https://download.pytorch.org/whl/cu130/torchvision-0.24.1%2Bcu130-cp312-cp312-manylinux_2_28_x86_64.whl",
-  "vllm @ https://github.com/vllm-project/vllm/releases/download/v0.16.0/vllm-0.16.0+cu130-cp38-abi3-manylinux_2_35_x86_64.whl",
-]
 dev = [
+  "ruff>=0.9.0",
   "matplotlib>=3.10.7",
   "mediapy>=1.2.4",
   "ipykernel>=6.29.3",
@@ -48,9 +37,16 @@ dev = [
 ]
 
 [tool.uv]
-conflicts = [
-  [{ extra = "cu12" }, { extra = "cu13" }],
-]
+# The external Alpamayo packages pin torch==2.8.0; override so the project's
+# torch==2.9.1 wins and `uv lock`/`uv sync` resolve cleanly. Targets CUDA 12.8.
+override-dependencies = ["torch==2.9.1"]
 
 [tool.ruff]
 line-length = 100
+
+[tool.ruff.lint]
+# pyflakes (F) + import sorting (I) + default pycodestyle (E4/E7/E9).
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.format]
+# Defaults: double quotes, line-length from [tool.ruff].

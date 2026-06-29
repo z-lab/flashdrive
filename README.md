@@ -23,7 +23,7 @@
 | **CUDA / Driver** | CUDA 12.8, NVIDIA driver >= 580.x |
 | **GPU** | Any NVIDIA GPU with compute capability >= 8.0 |
 
-The default install targets **CUDA 12.8**, which works on Jetson Thor, RTX 30/40 series, and RTX PRO 6000. For **Blackwell GPUs using CUDA>=13** (e.g. RTX 5090), use the `cu13` extra as noted below.
+The install targets **CUDA 12.8**, which works on Jetson Thor, RTX 30/40 series, RTX PRO 6000, and Blackwell.
 
 ### 🔧 Install with uv
 
@@ -33,56 +33,29 @@ source .venv/bin/activate
 
 uv sync
 uv pip install --no-build-isolation flash-attn
-
-cd kernels
-uv pip install --no-build-isolation .
 ```
 
-For Blackwell GPUs with CUDA 13, replace `uv sync` with:
-```bash
-uv sync --extra cu13
-```
-
-### 🔧 Install with conda + pip
-
-```bash
-conda create -n flashdrive python=3.12
-conda activate flashdrive
-
-pip install -e .
-pip install --no-build-isolation flash-attn
-
-cd kernels
-pip install --no-build-isolation .
-
-```
-
-For Blackwell GPUs with CUDA 13, replace `pip install -e .` with:
-```bash
-pip install -e ".[cu13]"
-```
-
+`uv sync` installs everything (including the `paroquant` rotation kernel, which
+JIT-builds on first use); only `flash-attn` needs the out-of-band step above.
 
 ### 💻 Inference
 
-Baseline inference (no FlashDrive, via `--baseline`); pass `--version v1` for Alpamayo 1:
+Two modes: optimized FlashDrive (default) or the stock model (`--baseline`), for
+before/after timing. Use `--version v1` for Alpamayo 1, `--version v1p5` for Alpamayo 1.5.
+
+Optimized FlashDrive (Alpamayo 1.5):
 ```bash
-python examples/inference.py --baseline --version v1p5 --model_path nvidia/Alpamayo-1.5-10B
+python scripts/infer.py --version v1p5
 ```
 
-FlashDrive inference (Alpamayo 1.5):
+Baseline (stock model):
 ```bash
-python examples/inference.py --version v1p5
+python scripts/infer.py --baseline --version v1p5
 ```
 
-FlashDrive inference (Alpamayo 1):
-```bash
-python examples/inference.py --version v1
-```
-
-The per-version checkpoints (`--model_path`, `--draft_model_path`,
-`--quantized_model_path`) default to the z-lab finetuned/DFlash/PARO releases and
-can be overridden on the command line.
+The base checkpoint defaults per version (`z-lab/Alpamayo-1.5-10B`,
+`z-lab/Alpamayo-R1-10B`); the W4A8 (`-PARO`) and DFlash (`-DFlash`) variants are
+derived from it. Override the base with `--model_path`.
 
 ### 📊 Performance
 We evaluate FlashDrive on Alpamayo 1.5 running on an RTX PRO 6000. Every stage of the pipeline contributes to the overall speedup; no single optimization would have been sufficient on its own. With FlashDrive, latency drops further to 159ms, a 4.5× speedup, while ADE even improves.

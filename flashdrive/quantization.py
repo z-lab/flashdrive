@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import logging
 
+import paroquant.kernels.cuda  # noqa: F401 - registers torch.ops.rotation.rotate
 import torch
 import torch.nn as nn
-import paroquant.kernels.cuda  # noqa: F401 - registers torch.ops.rotation.rotate
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +34,7 @@ def _marlin_linear_fn():
         from vllm.model_executor.layers.quantization.utils.marlin_utils import (
             apply_awq_marlin_linear,
         )
+
         _apply_awq_marlin_linear = apply_awq_marlin_linear
     return _apply_awq_marlin_linear
 
@@ -59,14 +60,10 @@ class Rotation(nn.Module):
         device = "cuda"
 
         if rotation_angles is None:
-            rotation_angles = torch.zeros(
-                KROT, dim // 2, device="cuda", dtype=torch.float16
-            )
+            rotation_angles = torch.zeros(KROT, dim // 2, device="cuda", dtype=torch.float16)
 
         if rotation_pairs is None:
-            single_group_idx_ij = torch.randperm(
-                GROUP_SIZE, dtype=torch.int, device=device
-            )
+            single_group_idx_ij = torch.randperm(GROUP_SIZE, dtype=torch.int, device=device)
             one_krot_layer_idx_ij = single_group_idx_ij.repeat(num_groups)
             rotation_pairs = one_krot_layer_idx_ij.unsqueeze(0).expand(KROT, -1)
 
@@ -78,9 +75,7 @@ class Rotation(nn.Module):
         self.register_buffer("channel_scales", channel_scales.clone().contiguous())
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        output = torch.ops.rotation.rotate(
-            x, self.pairs, self.theta, self.channel_scales, 128
-        )
+        output = torch.ops.rotation.rotate(x, self.pairs, self.theta, self.channel_scales, 128)
         return output
 
 
@@ -103,7 +98,6 @@ class WQLinear(nn.Module):
 
 
 class RotateLinearInt4(nn.Module):
-
     def __init__(self, in_feat, out_feat):
         super().__init__()
         self.in_features = in_feat
@@ -154,6 +148,7 @@ class MarlinW4A8Linear(nn.Module):
         self.group_size = group_size
 
         from vllm.scalar_type import scalar_types
+
         self.quant_type = scalar_types.uint4
 
         self.register_buffer("qweight", torch.empty(0, dtype=torch.int32))
@@ -165,8 +160,9 @@ class MarlinW4A8Linear(nn.Module):
         self.register_buffer("input_global_scale", torch.ones(1, dtype=torch.float32))
         self.register_buffer("bias", None)
 
-    def _load_from_state_dict(self, state_dict, prefix, local_metadata,
-                              strict, missing_keys, unexpected_keys, error_msgs):
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
         """Override to allow loading Marlin buffers whose shapes differ from
         the empty(0) placeholders created in __init__."""
         handled = {}
@@ -178,8 +174,13 @@ class MarlinW4A8Linear(nn.Module):
             elif strict:
                 missing_keys.append(key)
         super()._load_from_state_dict(
-            state_dict, prefix, local_metadata,
-            strict, missing_keys, unexpected_keys, error_msgs,
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
         )
         self._buffers.update(handled)
 
@@ -260,10 +261,12 @@ def load_marlin_state_dict(model, save_path: str) -> None:
     save_dir = Path(save_path)
     if not save_dir.is_dir():
         from huggingface_hub import snapshot_download
+
         save_dir = Path(snapshot_download(save_path))
     safetensor_files = sorted(save_dir.glob("model*.safetensors"))
     if safetensor_files:
         from safetensors.torch import load_file
+
         sd = {}
         for f in safetensor_files:
             sd.update(load_file(str(f), device="cpu"))
@@ -304,6 +307,7 @@ def load_paroquant_pretrained(
 
     if model_cls is None:
         from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
+
         model_cls = Alpamayo1_5
 
     model = model_cls.from_pretrained(base_model_path, dtype=dtype)

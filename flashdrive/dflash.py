@@ -14,23 +14,23 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import torch
+from alpamayo1_5.models.token_utils import replace_padding_after_eos, to_special_token
 from torch import nn
-from typing_extensions import Tuple, Unpack
 from transformers.cache_utils import Cache
 from transformers.generation.logits_process import LogitsProcessor
 from transformers.models.qwen3.modeling_qwen3 import (
+    ALL_ATTENTION_FUNCTIONS,
+    FlashAttentionKwargs,
+    GradientCheckpointingLayer,
+    Qwen3Config,
+    Qwen3MLP,
+    Qwen3PreTrainedModel,
     Qwen3RMSNorm,
     Qwen3RotaryEmbedding,
-    Qwen3Config,
-    Qwen3PreTrainedModel,
-    Qwen3MLP,
-    GradientCheckpointingLayer,
-    FlashAttentionKwargs,
-    rotate_half,
     eager_attention_forward,
-    ALL_ATTENTION_FUNCTIONS,
+    rotate_half,
 )
-from alpamayo1_5.models.token_utils import replace_padding_after_eos, to_special_token
+from typing_extensions import Tuple, Unpack
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +42,7 @@ def build_target_layer_ids(num_target_layers: int, num_draft_layers: int) -> lis
     end = num_target_layers - 3
     span = end - start
     target_layer_ids = [
-        int(round(start + (i * span) / (num_draft_layers - 1)))
-        for i in range(num_draft_layers)
+        int(round(start + (i * span) / (num_draft_layers - 1))) for i in range(num_draft_layers)
     ]
     return target_layer_ids
 
@@ -97,26 +96,38 @@ class Qwen3DFlashAttention(nn.Module):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
-        self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
+        self.head_dim = getattr(
+            config, "head_dim", config.hidden_size // config.num_attention_heads
+        )
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = config.attention_dropout
         self.is_causal = False
         self.q_proj = nn.Linear(
-            config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
+            config.hidden_size,
+            config.num_attention_heads * self.head_dim,
+            bias=config.attention_bias,
         )
         self.k_proj = nn.Linear(
-            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+            config.hidden_size,
+            config.num_key_value_heads * self.head_dim,
+            bias=config.attention_bias,
         )
         self.v_proj = nn.Linear(
-            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+            config.hidden_size,
+            config.num_key_value_heads * self.head_dim,
+            bias=config.attention_bias,
         )
         self.o_proj = nn.Linear(
-            config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
+            config.num_attention_heads * self.head_dim,
+            config.hidden_size,
+            bias=config.attention_bias,
         )
         self.q_norm = Qwen3RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = Qwen3RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.sliding_window = config.sliding_window if config.layer_types[layer_idx] == "sliding_attention" else None
+        self.sliding_window = (
+            config.sliding_window if config.layer_types[layer_idx] == "sliding_attention" else None
+        )
 
     def forward(
         self,
@@ -164,6 +175,7 @@ class Qwen3DFlashAttention(nn.Module):
         attn_output = self.o_proj(attn_output)
         return attn_output, attn_weights
 
+
 class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
     def __init__(self, config: Qwen3Config, layer_idx: int):
         super().__init__()
@@ -183,7 +195,9 @@ class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
         output_attentions: Optional[bool] = False,
         use_cache: Optional[bool] = False,
         cache_position: Optional[torch.LongTensor] = None,
-        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,  # necessary, but kept here for BC
+        position_embeddings: Optional[
+            Tuple[torch.Tensor, torch.Tensor]
+        ] = None,  # necessary, but kept here for BC
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> torch.Tensor:
         residual = hidden_states
@@ -211,19 +225,27 @@ class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
 class DFlashDraftModel(Qwen3PreTrainedModel):
     config_class = Qwen3Config
     _no_split_modules = ["Qwen3DFlashDecoderLayer"]
+
     def __init__(self, config) -> None:
         super().__init__(config)
         self.config = config
         self.layers = nn.ModuleList(
-            [Qwen3DFlashDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
+            [
+                Qwen3DFlashDecoderLayer(config, layer_idx)
+                for layer_idx in range(config.num_hidden_layers)
+            ]
         )
-        if hasattr(config, 'target_layer_ids') and config.target_layer_ids is not None:
+        if hasattr(config, "target_layer_ids") and config.target_layer_ids is not None:
             self.target_layer_ids = config.target_layer_ids
         else:
-            self.target_layer_ids = build_target_layer_ids(config.num_target_layers, config.num_hidden_layers)
+            self.target_layer_ids = build_target_layer_ids(
+                config.num_target_layers, config.num_hidden_layers
+            )
         self.norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = Qwen3RotaryEmbedding(config)
-        self.fc = nn.Linear(len(self.target_layer_ids) * config.hidden_size, config.hidden_size, bias=False)
+        self.fc = nn.Linear(
+            len(self.target_layer_ids) * config.hidden_size, config.hidden_size, bias=False
+        )
         self.hidden_norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.block_size = getattr(config, "block_size", 8)
         self.context_len = getattr(config, "context_len", 1)
@@ -257,7 +279,7 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
 
 
 def load_dflash_draft_model(
-    draft_model_name_or_path: str = "z-lab/Alpamayo-R1-DFlash",
+    draft_model_name_or_path: str = "z-lab/Alpamayo-R1-10B-DFlash",
     device: str | torch.device = "cuda",
     dtype: torch.dtype = torch.bfloat16,
     dflash_path: str | Path | None = None,
@@ -271,15 +293,18 @@ def load_dflash_draft_model(
     if str(dflash_path) not in sys.path:
         sys.path.insert(0, str(dflash_path))
 
-
     logger.info(f"Loading DFlash draft model from {draft_model_name_or_path}")
 
-    draft_model = DFlashDraftModel.from_pretrained(
-        draft_model_name_or_path,
-        trust_remote_code=True,
-        dtype=dtype,
-        local_files_only=local_files_only,
-    ).to(device).eval()
+    draft_model = (
+        DFlashDraftModel.from_pretrained(
+            draft_model_name_or_path,
+            trust_remote_code=True,
+            dtype=dtype,
+            local_files_only=local_files_only,
+        )
+        .to(device)
+        .eval()
+    )
 
     info_parts = [
         f"{draft_model.config.num_hidden_layers} layers",
@@ -326,7 +351,9 @@ def setup_dflash_for_model(
     if mask_token_id is not None:
         vocab_size = model.vlm.get_input_embeddings().weight.shape[0]
         if mask_token_id == vocab_size:
-            logger.info(f"[DFlash] Resizing embeddings from {vocab_size} to {vocab_size + 1} for mask token")
+            logger.info(
+                f"[DFlash] Resizing embeddings from {vocab_size} to {vocab_size + 1} for mask token"
+            )
             model.vlm.resize_token_embeddings(vocab_size + 1)
         elif mask_token_id > vocab_size:
             raise ValueError(
@@ -349,7 +376,9 @@ def setup_dflash_for_model(
             model.vlm.get_input_embeddings().weight[mask_token_id] = mask_emb
         logger.info(f"[DFlash] Loaded exact mask embedding for token ID {mask_token_id}")
     elif mask_token_id is not None:
-        logger.info(f"[DFlash] Initializing mask token {mask_token_id} embedding to vocabulary mean")
+        logger.info(
+            f"[DFlash] Initializing mask token {mask_token_id} embedding to vocabulary mean"
+        )
         input_embeddings = model.vlm.get_input_embeddings()
         with torch.no_grad():
             mean_embedding = input_embeddings.weight[:-1].mean(dim=0)
@@ -440,18 +469,23 @@ class DFlashMixin:
                     use_cache=True,
                 )
                 logits = self.vlm.lm_head(output.last_hidden_state[:, -1])
-                context = torch.cat(output.hidden_states, dim=-1)[:, -self._dflash_context_len:, :]
+                context = torch.cat(output.hidden_states, dim=-1)[:, -self._dflash_context_len :, :]
                 return logits, context
+
             return dflash_prefill_fn
 
-        return self._compiled_step("dflash_prefill", {
-            "inputs_embeds": inputs_embeds,
-            "position_ids": position_ids,
-            "cache_position": cache_position,
-            "visual_pos_masks": visual_pos_masks,
-            "deepstack_embeds": deepstack_image_embeds,
-            "streaming_mask": streaming_attention_mask,
-        }, make_fn)
+        return self._compiled_step(
+            "dflash_prefill",
+            {
+                "inputs_embeds": inputs_embeds,
+                "position_ids": position_ids,
+                "cache_position": cache_position,
+                "visual_pos_masks": visual_pos_masks,
+                "deepstack_embeds": deepstack_image_embeds,
+                "streaming_mask": streaming_attention_mask,
+            },
+            make_fn,
+        )
 
     def _dflash_verify(
         self,
@@ -472,13 +506,18 @@ class DFlashMixin:
                 logits = self._dflash_lm_head(output.last_hidden_state)
                 context = torch.cat(output.hidden_states, dim=-1)
                 return logits, context
+
             return verify_fn
 
-        return self._compiled_step(f"dflash_verify_{mode}", {
-            "input_ids": input_ids,
-            "position_ids": position_ids,
-            "cache_position": cache_position,
-        }, make_fn)
+        return self._compiled_step(
+            f"dflash_verify_{mode}",
+            {
+                "input_ids": input_ids,
+                "position_ids": position_ids,
+                "cache_position": cache_position,
+            },
+            make_fn,
+        )
 
     def _dflash_draft(
         self,
@@ -499,13 +538,18 @@ class DFlashMixin:
                 )
                 logits = self._dflash_lm_head(hidden[:, 1:, :])
                 return hidden, logits
+
             return draft_fn
 
-        return self._compiled_step("dflash_draft", {
-            "block_ids": block_output_ids,
-            "context": target_context,
-            "pos_ids": position_ids,
-        }, make_fn)
+        return self._compiled_step(
+            "dflash_draft",
+            {
+                "block_ids": block_output_ids,
+                "context": target_context,
+                "pos_ids": position_ids,
+            },
+            make_fn,
+        )
 
     def _dflash_traj_forward(
         self,
@@ -523,13 +567,18 @@ class DFlashMixin:
                     cache_position=b["cache_pos"],
                     use_cache=True,
                 )
+
             return traj_fwd_fn
 
-        self._compiled_step(f"dflash_traj_forward_{mode}", {
-            "ids": traj_token_id,
-            "pos": position_ids,
-            "cache_pos": cache_position,
-        }, make_fn)
+        self._compiled_step(
+            f"dflash_traj_forward_{mode}",
+            {
+                "ids": traj_token_id,
+                "pos": position_ids,
+                "cache_pos": cache_position,
+            },
+            make_fn,
+        )
 
     # =========================== Speculative decode loop ===========================
 
@@ -552,9 +601,9 @@ class DFlashMixin:
         context_len = self._dflash_context_len
         max_length = num_input_tokens + max_new_tokens
 
-        reset_position_ids = torch.arange(
-            0, context_len + block_size, device=device
-        ).unsqueeze(0).expand(bsz, -1)
+        reset_position_ids = (
+            torch.arange(0, context_len + block_size, device=device).unsqueeze(0).expand(bsz, -1)
+        )
         base_block_positions = torch.arange(0, block_size, device=device, dtype=torch.long)
         if rope_deltas is not None:
             rope_deltas_long = rope_deltas.to(dtype=torch.long, device=device)
@@ -568,15 +617,16 @@ class DFlashMixin:
 
             block_positions = base_block_positions + start
             if rope_deltas is not None:
-                block_position_ids = (
-                    block_positions.view(1, 1, -1).expand(3, bsz, -1)
-                    + rope_deltas_long.unsqueeze(-1)
-                )
+                block_position_ids = block_positions.view(1, 1, -1).expand(
+                    3, bsz, -1
+                ) + rope_deltas_long.unsqueeze(-1)
             else:
                 block_position_ids = block_positions.unsqueeze(0).expand(3, bsz, -1)
 
             _draft_hidden, draft_logits = self._dflash_draft(
-                block_output_ids, target_hidden, reset_position_ids,
+                block_output_ids,
+                target_hidden,
+                reset_position_ids,
             )
 
             block_output_ids[:, 1:] = sample_tokens(
@@ -586,7 +636,9 @@ class DFlashMixin:
             verify_cache_position = torch.arange(
                 current_seq_len, current_seq_len + block_size, device=device
             )
-            verify_position_ids = full_position_ids if full_position_ids is not None else block_position_ids
+            verify_position_ids = (
+                full_position_ids if full_position_ids is not None else block_position_ids
+            )
             verify_logits, verify_context = self._dflash_verify(
                 block_output_ids,
                 verify_position_ids,
@@ -594,9 +646,7 @@ class DFlashMixin:
                 mode=mode,
             )
 
-            posterior = sample_tokens(
-                verify_logits, temperature, self._dflash_logits_processor
-            )
+            posterior = sample_tokens(verify_logits, temperature, self._dflash_logits_processor)
 
             matches = block_output_ids[:, 1:] == posterior[:, :-1]
             acceptance_length = matches.cumprod(dim=1).sum(dim=1)[0].item()
@@ -615,7 +665,7 @@ class DFlashMixin:
                 accepted_tokens = output_ids[0, start : start + acceptance_length + 2]
                 stop_token = stop_token_ids[0]
 
-                is_stop = (accepted_tokens == stop_token)
+                is_stop = accepted_tokens == stop_token
                 if is_stop.any():
                     stop_position = is_stop.nonzero(as_tuple=True)[0][0].item()
                     hit_stop = True
@@ -644,11 +694,16 @@ class DFlashMixin:
                 # Accepted more tokens than context window — just take the last context_len
                 target_hidden = accepted_hidden[:, -context_len:, :]
             else:
-                target_hidden = torch.cat([
-                    target_hidden[:, n_accepted:, :],
-                    accepted_hidden,
-                ], dim=1)
-            assert target_hidden.shape[1] == context_len, "Target hidden state should have context_len tokens."
+                target_hidden = torch.cat(
+                    [
+                        target_hidden[:, n_accepted:, :],
+                        accepted_hidden,
+                    ],
+                    dim=1,
+                )
+            assert target_hidden.shape[1] == context_len, (
+                "Target hidden state should have context_len tokens."
+            )
 
         output_ids = output_ids[:, :max_length]
         mask = output_ids[0] != self._dflash_mask_token_id
@@ -657,7 +712,9 @@ class DFlashMixin:
         if stop_token_ids is not None:
             stop_token_ids_tensor = torch.tensor(stop_token_ids, device=device)
             generated_tokens = output_ids[0, num_input_tokens:]
-            stop_indices = torch.isin(generated_tokens, stop_token_ids_tensor).nonzero(as_tuple=True)[0]
+            stop_indices = torch.isin(generated_tokens, stop_token_ids_tensor).nonzero(
+                as_tuple=True
+            )[0]
             if stop_indices.numel() > 0:
                 output_ids = output_ids[:, : num_input_tokens + stop_indices[0] + 1]
 
@@ -738,10 +795,9 @@ class DFlashMixin:
         if streaming:
             traj_position_ids = self._cached_position_ids
         else:
-            traj_position_ids = (
-                torch.tensor([[[cur_seq_len]]], device=device, dtype=torch.long).expand(3, 1, 1)
-                + rope_deltas.unsqueeze(-1)
-            )
+            traj_position_ids = torch.tensor(
+                [[[cur_seq_len]]], device=device, dtype=torch.long
+            ).expand(3, 1, 1) + rope_deltas.unsqueeze(-1)
         self._dflash_traj_forward(traj_token, traj_position_ids, traj_cache_position, mode=mode)
 
         generated_tokens = dflash_output_ids[:, num_input_tokens:]

@@ -1,19 +1,21 @@
-# End-to-end inference example: loads a dataset, runs the model, reports minADE +
-# per-step latency. Works for both Alpamayo 1 (R1, --version v1) and Alpamayo 1.5
-# (--version v1p5), and for both the optimized FlashDrive path (default; streaming +
-# DFlash + W4A8 + compile) and the stock model (--baseline), for before/after timing.
+# End-to-end inference: load a clip, run the model, report minADE + per-step latency.
+# Two modes only: optimized FlashDrive (default; streaming + DFlash + W4A8 + expert
+# fusion + action caching + compile) or the stock model (--baseline), for before/after
+# timing. Works for Alpamayo 1 (--version v1) and Alpamayo 1.5 (--version v1p5).
 import argparse
+import importlib
 import logging
 import time
 
 import numpy as np
 import torch
 
-from flashdrive import apply_flashdrive, data_utils, load_paroquant_pretrained
-from flashdrive.dflash import setup_dflash_for_model
+from flashdrive import data_utils, load_paroquant_pretrained
+
 # Imports flashdrive._patches for fuse_expert_projections and, as a side effect, the
 # torch 2.9 Conv3D fix used by the baseline path too.
 from flashdrive._patches import fuse_expert_projections
+from flashdrive.dflash import setup_dflash_for_model
 
 logging.basicConfig(
     level=logging.INFO,
@@ -24,46 +26,56 @@ logger = logging.getLogger(__name__)
 # Enable TF32 matmul for better perf on Ampere+ GPUs.
 torch.set_float32_matmul_precision("high")
 
-# Version-specific Alpamayo package wiring, populated by _setup_version().
-helper = None
-load_physical_aiavdataset = None
-Alpamayo = None
-IS_V1P5 = False
-
-DEFAULTS = {
+# Per-version registry. Adding a new Alpamayo release is one entry here — everything
+# version-specific (the model package, base checkpoint, sampling, prompt format) lives
+# in the config rather than in scattered version flags. The DFlash (draft) and PARO
+# (W4A8) checkpoints are derived from the base by suffix (-DFlash / -PARO).
+VERSIONS = {
     "v1": {
-        "model_path": "z-lab/Alpamayo-R1-10B-finetuned",
-        "draft_model_path": "z-lab/Alpamayo-R1-DFlash",
-        "quantized_model_path": "z-lab/Alpamayo-R1-10B-finetuned-PARO",
+        "model_path": "z-lab/Alpamayo-R1-10B",
         "num_traj_samples": 1,
+        "package": "alpamayo_r1",
+        "model_module": "alpamayo_r1.models.alpamayo_r1",
+        "model_cls": "AlpamayoR1",
+        "camera_conditioned": False,
     },
     "v1p5": {
-        "model_path": "z-lab/Alpamayo-1.5-10B-finetuned",
-        "draft_model_path": "z-lab/Alpamayo-1.5-DFlash",
-        "quantized_model_path": "z-lab/Alpamayo-1.5-10B-finetuned-PARO",
+        "model_path": "z-lab/Alpamayo-1.5-10B",
         "num_traj_samples": 6,
+        "package": "alpamayo1_5",
+        "model_module": "alpamayo1_5.models.alpamayo1_5",
+        "model_cls": "Alpamayo1_5",
+        "camera_conditioned": True,
     },
 }
 
+# Fixed optimized-path configuration.
+MAX_NEW_TOKENS = 128
+DIFFUSION_STEPS = 8
+CACHE_STEPS = [3, 4, 5, 6]
+
+# Active version config + the Alpamayo package objects, populated by _setup_version().
+cfg = None
+helper = None
+load_physical_aiavdataset = None
+Alpamayo = None
+
 
 def _setup_version(version: str):
-    """Import the Alpamayo model package for the requested version."""
-    global helper, load_physical_aiavdataset, Alpamayo, IS_V1P5
-    IS_V1P5 = version == "v1p5"
-    if IS_V1P5:
-        from alpamayo1_5 import helper as _helper
-        from alpamayo1_5.load_physical_aiavdataset import load_physical_aiavdataset as _load
-        from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5 as _Model
-    else:
-        from alpamayo_r1 import helper as _helper
-        from alpamayo_r1.load_physical_aiavdataset import load_physical_aiavdataset as _load
-        from alpamayo_r1.models.alpamayo_r1 import AlpamayoR1 as _Model
-    helper, load_physical_aiavdataset, Alpamayo = _helper, _load, _Model
+    """Import the Alpamayo model package for the requested version (per VERSIONS)."""
+    global cfg, helper, load_physical_aiavdataset, Alpamayo
+    cfg = VERSIONS[version]
+    pkg = cfg["package"]
+    helper = importlib.import_module(f"{pkg}.helper")
+    load_physical_aiavdataset = importlib.import_module(
+        f"{pkg}.load_physical_aiavdataset"
+    ).load_physical_aiavdataset
+    Alpamayo = getattr(importlib.import_module(cfg["model_module"]), cfg["model_cls"])
 
 
 def _create_message(frames, dataset):
-    """v1.5 conditions the prompt on camera indices; v1 does not."""
-    if IS_V1P5:
+    """Some versions condition the prompt on camera indices; others do not."""
+    if cfg["camera_conditioned"]:
         return helper.create_message(frames, camera_indices=dataset["camera_indices"])
     return helper.create_message(frames)
 
@@ -121,7 +133,7 @@ def calc_minADE(gt_future_xyz, pred_xyz):
 
 @torch.inference_mode()
 def run_inference(args, model, model_inputs, streaming, _logging=True):
-    """Run one trajectory rollout — stock VLM (baseline) or FlashDrive."""
+    """Run one trajectory rollout — stock VLM (baseline) or optimized FlashDrive."""
     with torch.autocast("cuda", dtype=torch.bfloat16):
         if args.baseline:
             pred_xyz, pred_rot, extra = model.sample_trajectories_from_data_with_vlm_rollout(
@@ -132,16 +144,15 @@ def run_inference(args, model, model_inputs, streaming, _logging=True):
         else:
             pred_xyz, pred_rot, extra = model.sample_trajectories_from_flashdrive(
                 data=helper.to_device(model_inputs, "cuda"),
-                streaming=streaming,
-                dflash=not args.disable_dflash,
-                torch_compile=args.torch_compile,
+                streaming=True,
+                dflash=True,
                 num_traj_samples=args.num_traj_samples,
-                max_new_tokens=128,
+                max_new_tokens=MAX_NEW_TOKENS,
                 return_extra=True,
                 diffusion_kwargs={
-                    "inference_step": args.diffusion_steps,
-                    "cache_steps": args.cache_steps,
-                    "int_method": "euler" if args.cache_steps is None else "euler_with_cache",
+                    "inference_step": DIFFUSION_STEPS,
+                    "cache_steps": CACHE_STEPS,
+                    "int_method": "euler_with_cache",
                 },
             )
         if pred_xyz is None:
@@ -156,13 +167,17 @@ def run_inference(args, model, model_inputs, streaming, _logging=True):
 
 
 def run(args, model, processor):
-    # The baseline always runs the stock non-streaming rollout.
-    streaming = not args.baseline and not args.disable_streaming
+    # Optimized runs streaming; the baseline runs the stock non-streaming rollout.
+    streaming = not args.baseline
 
     logger.info("Loading inputs...")
     all_inputs = create_inputs(
-        processor=processor, num_windows=args.num_steps, clip_id=args.clip_id,
-        t0_us=args.t0_us, time_step_us=args.time_step_us, streaming=streaming,
+        processor=processor,
+        num_windows=args.num_steps,
+        clip_id=args.clip_id,
+        t0_us=args.t0_us,
+        time_step_us=args.time_step_us,
+        streaming=streaming,
     )
 
     logger.info("Warmup")
@@ -171,7 +186,7 @@ def run(args, model, processor):
     logger.info("Warmup completed")
 
     minADE_list, latencies = [], []
-    for i, model_inputs in enumerate(all_inputs[args.warmup_steps:]):
+    for i, model_inputs in enumerate(all_inputs[args.warmup_steps :]):
         torch.cuda.synchronize()
         _t0 = time.perf_counter()
         minADE, _ = run_inference(args, model, model_inputs, streaming, _logging=True)
@@ -179,7 +194,9 @@ def run(args, model, processor):
         lat_ms = (time.perf_counter() - _t0) * 1000.0
         latencies.append(lat_ms)
         minADE_list.append(minADE)
-        logger.info(f"Step {i+1+args.warmup_steps}/{len(all_inputs)} completed | Latency: {lat_ms:.1f} ms")
+        logger.info(
+            f"Step {i + 1 + args.warmup_steps}/{len(all_inputs)} completed | Latency: {lat_ms:.1f} ms"
+        )
 
     logger.info(f"Average MinADE: {np.mean(minADE_list)}")
     logger.info(
@@ -189,60 +206,61 @@ def run(args, model, processor):
 
 
 def build_model(args):
-    """Construct the model: stock (baseline) or FlashDrive-applied (optionally W4A8)."""
+    """Construct the model: stock (baseline) or the full optimized FlashDrive stack."""
     if args.baseline:
         model = Alpamayo.from_pretrained(args.model_path, dtype=torch.bfloat16).to(args.device)
         model.eval()
         return model
 
-    if args.disable_w4a8:
-        model = Alpamayo.from_pretrained(args.model_path, dtype=torch.bfloat16)
-        model = apply_flashdrive(model).to(args.device)
-        model.eval()
-    else:
-        model = load_paroquant_pretrained(
-            base_model_path=args.model_path,
-            save_path=args.quantized_model_path,
-            model_cls=Alpamayo,
-            mode="streaming" if not args.disable_streaming else "non-streaming",
-            device=args.device,
-        )
-        fuse_expert_projections(model)
-
-    if not args.disable_dflash:
-        setup_dflash_for_model(model, args.draft_model_path)
+    # Optimized: W4A8 (PARO) + FlashDrive patches + expert fusion + DFlash drafting.
+    model = load_paroquant_pretrained(
+        base_model_path=args.model_path,
+        save_path=args.quantized_model_path,
+        model_cls=Alpamayo,
+        mode="streaming",
+        device=args.device,
+    )
+    fuse_expert_projections(model)
+    setup_dflash_for_model(model, args.draft_model_path)
     return model
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--version", choices=["v1", "v1p5"], default="v1",
-                        help="v1 = Alpamayo 1 (R1, Qwen3-VL), v1p5 = Alpamayo 1.5 (Cosmos)")
-    parser.add_argument("--baseline", action="store_true", default=False,
-                        help="Run the stock model (no FlashDrive) for before/after comparison.")
-    # Version-specific defaults are filled from DEFAULTS when left unset.
-    parser.add_argument("--model_path", type=str, default=None)
-    parser.add_argument("--draft_model_path", type=str, default=None)
-    parser.add_argument("--quantized_model_path", type=str, default=None)
-    parser.add_argument("--num_traj_samples", type=int, default=None)
-    parser.add_argument("--warmup_steps", type=int, default=3)
+    parser.add_argument(
+        "--version",
+        choices=list(VERSIONS),
+        default="v1",
+        help="v1 = Alpamayo 1 (R1, Qwen3-VL), v1p5 = Alpamayo 1.5 (Cosmos)",
+    )
+    parser.add_argument(
+        "--baseline",
+        action="store_true",
+        default=False,
+        help="Run the stock model instead of optimized FlashDrive.",
+    )
+    parser.add_argument(
+        "--model_path",
+        type=str,
+        default=None,
+        help="Base checkpoint repo; -DFlash/-PARO are derived from it. "
+        "Defaults to the z-lab release for the chosen version.",
+    )
     parser.add_argument("--num_steps", type=int, default=120)
+    parser.add_argument("--warmup_steps", type=int, default=3)
     parser.add_argument("--clip_id", type=str, default="87147a1b-3eef-4c25-94d2-ec7718a49a7a")
     parser.add_argument("--t0_us", type=int, default=1_700_000)
     parser.add_argument("--time_step_us", type=int, default=100_000)
     parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument("--disable_streaming", action="store_true", default=False)
-    parser.add_argument("--disable_dflash", action="store_true", default=False)
-    parser.add_argument("--disable_w4a8", action="store_true", default=False)
-    parser.add_argument("--diffusion_steps", type=int, default=8)
-    parser.add_argument("--cache_steps", type=int, nargs="*", default=[3, 4, 5, 6])
-    parser.add_argument("--torch_compile", type=str, default="max-autotune")
     args = parser.parse_args()
 
-    # Fill version-specific defaults for any checkpoint/sample args left unset.
-    for key, value in DEFAULTS[args.version].items():
-        if getattr(args, key) is None:
-            setattr(args, key, value)
+    # Per-version base checkpoint + sample count; derive the DFlash/PARO variants.
+    version_cfg = VERSIONS[args.version]
+    if args.model_path is None:
+        args.model_path = version_cfg["model_path"]
+    args.num_traj_samples = version_cfg["num_traj_samples"]
+    args.draft_model_path = f"{args.model_path}-DFlash"
+    args.quantized_model_path = f"{args.model_path}-PARO"
 
     _setup_version(args.version)
     model = build_model(args)
