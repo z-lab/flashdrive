@@ -3,7 +3,8 @@
 Self-contained: the rotation + quantized linear modules, the surgery that swaps a
 model's linears for the Marlin W4A8 path, the checkpoint weight loader, and the
 top-level ``load_paroquant_pretrained`` orchestrator. Built on the external
-``paroquant_kernels`` CUDA package (rotation op) and vLLM's Marlin kernels.
+``paroquant`` package's rotation CUDA kernel (``torch.ops.rotation.rotate``,
+registered by importing ``paroquant.kernels.cuda``) and vLLM's Marlin kernels.
 
 The checkpoint-production / export path (WQLinear -> AWQ -> Marlin conversion,
 saving) is not part of inference and has been removed.
@@ -15,7 +16,7 @@ import logging
 
 import torch
 import torch.nn as nn
-import paroquant_kernels  # noqa: F401 - registers torch.ops.rotation.rotate
+import paroquant.kernels.cuda  # noqa: F401 - registers torch.ops.rotation.rotate
 
 logger = logging.getLogger(__name__)
 

@@ -7,5 +7,3 @@ dist/
 .git/
 .ruff_cache/
 *.so
-kernels/build/
-kernels/*.egg-info/
