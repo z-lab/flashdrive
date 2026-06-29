@@ -1,5 +1,3 @@
-from typing import Optional, Union
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -10,10 +8,8 @@ from transformers.masking_utils import create_causal_mask
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.qwen3_vl.modeling_qwen3_vl import apply_rotary_pos_emb_vision
 from transformers.models.qwen3_vl.modeling_qwen3_vl import rotate_half, apply_rotary_pos_emb
-from transformers.integrations.flex_attention import flex_attention_forward
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
 import logging
-import gc
 
 logger = logging.getLogger(__name__)
 
@@ -400,46 +396,6 @@ class Qwen3VLTextAttention(qwen3vl.Qwen3VLTextAttention):
             delattr(self, "k_proj")
             delattr(self, "v_proj")
 
-            # Register hook to fuse q/k/v weights when loading from state_dict
-            self._register_load_state_dict_pre_hook(self._fuse_qkv_hook)
-
-    def _fuse_qkv_hook(self, state_dict, prefix, *args, **kwargs):
-        """Hook to fuse separate q/k/v weights into qkv_proj when loading state dict."""
-        q_key = f"{prefix}q_proj.weight"
-        k_key = f"{prefix}k_proj.weight"
-        v_key = f"{prefix}v_proj.weight"
-
-        if q_key in state_dict and k_key in state_dict and v_key in state_dict:
-            q_weight = state_dict.pop(q_key).cpu()
-            k_weight = state_dict.pop(k_key).cpu()
-            v_weight = state_dict.pop(v_key).cpu()
-
-            q_size, k_size = q_weight.shape[0], k_weight.shape[0]
-            qkv_weight = torch.empty(q_size + k_size + v_weight.shape[0], q_weight.shape[1], dtype=q_weight.dtype, device='cpu')
-            qkv_weight[:q_size].copy_(q_weight)
-            qkv_weight[q_size:q_size + k_size].copy_(k_weight)
-            qkv_weight[q_size + k_size:].copy_(v_weight)
-            state_dict[f"{prefix}qkv_proj.weight"] = qkv_weight
-
-            del q_weight, k_weight, v_weight
-
-            # Handle bias if exists
-            q_bias_key = f"{prefix}q_proj.bias"
-            if q_bias_key in state_dict:
-                q_bias = state_dict.pop(q_bias_key).cpu()
-                k_bias = state_dict.pop(f"{prefix}k_proj.bias").cpu()
-                v_bias = state_dict.pop(f"{prefix}v_proj.bias").cpu()
-                qkv_bias = torch.empty(q_size + k_size + v_bias.shape[0], dtype=q_bias.dtype, device='cpu')
-                qkv_bias[:q_size].copy_(q_bias)
-                qkv_bias[q_size:q_size + k_size].copy_(k_bias)
-                qkv_bias[q_size + k_size:].copy_(v_bias)
-                state_dict[f"{prefix}qkv_proj.bias"] = qkv_bias
-
-                del q_bias, k_bias, v_bias
-            
-            gc.collect()
-            torch.cuda.empty_cache()
-
     def forward(
         self,
         hidden_states=None,
@@ -514,27 +470,6 @@ class Qwen3VLTextMLP(qwen3vl.Qwen3VLTextMLP):
             )
             delattr(self, "gate_proj")
             delattr(self, "up_proj")
-
-            # Register hook to fuse gate/up weights when loading from state_dict
-            self._register_load_state_dict_pre_hook(self._fuse_gate_up_hook)
-
-    def _fuse_gate_up_hook(self, state_dict, prefix, *args, **kwargs):
-        """Hook to fuse separate gate/up weights into gate_up_proj when loading state dict."""
-        gate_key = f"{prefix}gate_proj.weight"
-        up_key = f"{prefix}up_proj.weight"
-
-        if gate_key in state_dict and up_key in state_dict:
-            gate_weight = state_dict.pop(gate_key).cpu()
-            up_weight = state_dict.pop(up_key).cpu()
-
-            gate_up_weight = torch.empty(gate_weight.shape[0] + up_weight.shape[0], gate_weight.shape[1], dtype=gate_weight.dtype, device='cpu')
-            gate_up_weight[:gate_weight.shape[0]].copy_(gate_weight)
-            gate_up_weight[gate_weight.shape[0]:].copy_(up_weight)
-            state_dict[f"{prefix}gate_up_proj.weight"] = gate_up_weight
-
-            del gate_weight, up_weight
-            gc.collect()
-            torch.cuda.empty_cache()
 
     def forward(self, x):
         if self.fuse_gate_up:
@@ -657,8 +592,6 @@ def _replace_module(
     old_module: nn.Module,
     new_class: type,
     mode: str = "streaming",
-    fuse_qkv: bool = False,
-    fuse_gate_up: bool = False,
 ) -> None:
     *parent_parts, name = module_path.split(".")
     parent = model
@@ -670,12 +603,12 @@ def _replace_module(
 
     if new_class is Qwen3VLTextAttention:
         layer_idx = getattr(old_module, "layer_idx", None)
-        new_module = new_class(config, layer_idx, mode=mode, fuse_qkv=fuse_qkv)
+        new_module = new_class(config, layer_idx, mode=mode)
 
         old_module = old_module.to("cpu")
         new_module.load_state_dict(old_module.state_dict(), assign=True)
     elif new_class is Qwen3VLTextMLP:
-        new_module = new_class(config, fuse_gate_up=fuse_gate_up)
+        new_module = new_class(config)
 
         old_module = old_module.to("cpu")
         new_module.load_state_dict(old_module.state_dict(), assign=True)
@@ -695,16 +628,12 @@ def _replace_module(
 def patch_for_torch_compile(
     model: nn.Module,
     mode: str = "streaming",
-    fuse_qkv: bool = False,
-    fuse_gate_up: bool = False,
 ) -> None:
     """Patch Qwen3-VL modules for torch.compile compatibility.
 
     Args:
         model: The model to patch.
         mode: "streaming" or "non_streaming".
-        fuse_qkv: If True, fuse q/k/v projections into a single QKVLinear.
-        fuse_gate_up: If True, fuse gate/up projections into a single MergedColumnLinear.
     """
 
     # Collect modules to replace first (avoid modifying during iteration)
@@ -718,7 +647,7 @@ def patch_for_torch_compile(
             modules_to_replace.append((module_path, module, _PATCHED_CLASSES[class_name]))
 
     for module_path, module, patched_class in modules_to_replace:
-        _replace_module(model, module_path, module, patched_class, mode=mode, fuse_qkv=fuse_qkv, fuse_gate_up=fuse_gate_up)
+        _replace_module(model, module_path, module, patched_class, mode=mode)
 
 
 def fuse_expert_projections(model, mode: str = "streaming"):

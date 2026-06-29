@@ -222,9 +222,7 @@ class StreamingMixin:
             input_ids, image_grid_thw, None, None
         )
 
-        inputs_embeds = self.vlm.model.get_input_embeddings()(input_ids)
-        image_mask = (input_ids == self.vlm.config.image_token_id).unsqueeze(-1).expand_as(inputs_embeds)
-        inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+        inputs_embeds, image_mask = self._embed_tokens_with_images(input_ids, image_embeds)
 
         padding_length = self.max_cache_len - input_ids.shape[1]
         if padding_length > 0:
@@ -241,7 +239,6 @@ class StreamingMixin:
 
         self._cached_position_ids = position_ids
         self._cached_rope_deltas = rope_deltas
-        self._cached_attention_mask = attention_mask
         self.vision_start_end_ids_ranges = vision_start_end_ids_ranges
         self.image_token_ids_ranges = image_token_ids_ranges
         self.traj_and_text_ids_range = traj_and_text_ids_range

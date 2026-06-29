@@ -69,8 +69,6 @@ setup(
             [
                 "pybind.cpp",
                 "paroquant_kernels/src/rotation.cu",
-                "paroquant_kernels/awq_inference_kernels/gemv/gemv_cuda.cu",
-                "paroquant_kernels/awq_inference_kernels/gemm/gemm_cuda.cu",
             ],
             extra_compile_args={
                 "cxx": ["-O2", "-fopenmp", "-lgomp", "-std=c++17", "-DENABLE_BF16"],

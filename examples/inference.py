@@ -138,8 +138,6 @@ def run_inference(args, model, model_inputs, streaming, _logging=True):
                 num_traj_samples=args.num_traj_samples,
                 max_new_tokens=128,
                 return_extra=True,
-                fuse_qkv=args.fuse_qkv,
-                fuse_gate_up=args.fuse_gate_up,
                 diffusion_kwargs={
                     "inference_step": args.diffusion_steps,
                     "cache_steps": args.cache_steps,
@@ -229,20 +227,16 @@ if __name__ == "__main__":
     parser.add_argument("--num_traj_samples", type=int, default=None)
     parser.add_argument("--warmup_steps", type=int, default=3)
     parser.add_argument("--num_steps", type=int, default=120)
-    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--clip_id", type=str, default="87147a1b-3eef-4c25-94d2-ec7718a49a7a")
     parser.add_argument("--t0_us", type=int, default=1_700_000)
     parser.add_argument("--time_step_us", type=int, default=100_000)
     parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument("--disable_compile", action="store_true", default=False)
     parser.add_argument("--disable_streaming", action="store_true", default=False)
     parser.add_argument("--disable_dflash", action="store_true", default=False)
     parser.add_argument("--disable_w4a8", action="store_true", default=False)
     parser.add_argument("--diffusion_steps", type=int, default=8)
     parser.add_argument("--cache_steps", type=int, nargs="*", default=[3, 4, 5, 6])
     parser.add_argument("--torch_compile", type=str, default="max-autotune")
-    parser.add_argument("--fuse_qkv", action="store_true", default=False)
-    parser.add_argument("--fuse_gate_up", action="store_true", default=False)
     args = parser.parse_args()
 
     # Fill version-specific defaults for any checkpoint/sample args left unset.

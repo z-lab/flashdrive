@@ -6,9 +6,8 @@ FlashDrive rollout: state init, torch.compile-wrapped primitives
 standard token-by-token decode loop, the shared action-sampling tail, and the
 single `_rollout` driver that the public `sample_trajectories_from_flashdrive`
 dispatches to. The streaming- and dflash-specific behaviour it calls into lives
-in :mod:`flashdrive.streaming_patch` and
-:mod:`flashdrive.dflash_patch`; both are mixed onto the model together
-with this class by :func:`flashdrive.apply.apply_flashdrive`.
+in :mod:`flashdrive.streaming` and :mod:`flashdrive.dflash`; both are mixed onto
+the model together with this class by :func:`flashdrive.apply_flashdrive`.
 """
 
 import logging
@@ -43,12 +42,10 @@ class FlashDriveBaseMixin:
         model_version: str = "v1",
         num_views: int = 4,
         num_frames_per_view: int = 4,
-        num_image_tokens_per_frame: int = 180,
     ):
         self.model_version = model_version
         self._past_key_values = None
         self._cached_position_ids = None
-        self._cached_attention_mask = None
         self._cached_streaming_attention_mask = None
         self._cached_rope_deltas = None
         self.vision_start_end_ids_ranges = None
@@ -58,7 +55,6 @@ class FlashDriveBaseMixin:
         self._torch_compile = "max-autotune"
         self.num_views = num_views
         self.num_frames_per_view = num_frames_per_view
-        self.num_image_tokens_per_frame = num_image_tokens_per_frame
 
     # =========================== Properties ===========================
 
@@ -148,6 +144,48 @@ class FlashDriveBaseMixin:
         torch.compiler.cudagraph_mark_step_begin()
         return getattr(self, compiled_attr)()
 
+    def _compiled_step(self, key: str, tensors: dict[str, Any], make_fn):
+        """Generic driver for the buffer-backed compiled primitives.
+
+        On first call (per ``key``) it allocates persistent input buffers shaped
+        like ``tensors``, builds the closure once via ``make_fn(buffers)``, and
+        caches both. Every call then copies the current inputs into those buffers
+        and dispatches through :meth:`_dispatch_compiled`. Keying by ``key``
+        (e.g. ``f"decode_{mode}"``) gives one cudagraph per input shape.
+
+        ``tensors`` values may be a Tensor, a list/tuple of Tensors (e.g. deepstack
+        embeds), or ``None`` (an absent optional input); ``buffers`` mirrors that
+        structure so the closure can index it by name.
+        """
+        fn_attr = f"_cstep_fn_{key}"
+        buf_attr = f"_cstep_buf_{key}"
+        compiled_attr = f"_cstep_compiled_{key}"
+
+        if not hasattr(self, fn_attr):
+            buffers: dict[str, Any] = {}
+            for name, t in tensors.items():
+                if t is None:
+                    buffers[name] = None
+                elif isinstance(t, (list, tuple)):
+                    buffers[name] = [torch.empty_like(e) for e in t]
+                else:
+                    buffers[name] = torch.empty_like(t)
+            setattr(self, buf_attr, buffers)
+            setattr(self, fn_attr, make_fn(buffers))
+
+        buffers = getattr(self, buf_attr)
+        for name, t in tensors.items():
+            if t is None:
+                continue
+            buf = buffers[name]
+            if isinstance(buf, list):
+                for b, e in zip(buf, t):
+                    b.copy_(e)
+            else:
+                buf.copy_(t)
+
+        return self._dispatch_compiled(getattr(self, fn_attr), compiled_attr)
+
     def _build_action_position_ids(
         self,
         streaming: bool,
@@ -165,25 +203,34 @@ class FlashDriveBaseMixin:
         position_ids += (rope_deltas + action_start_pos[None, :, None]).to(device)
         return position_ids
 
+    def _embed_tokens_with_images(
+        self, input_ids: torch.Tensor, image_embeds: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Embed tokens and scatter image features into the image-token slots.
+
+        Returns ``(inputs_embeds, image_mask)``; ``image_mask`` is the per-element
+        boolean mask the language-model forward reuses as ``visual_pos_masks``.
+        """
+        inputs_embeds = self.vlm.model.get_input_embeddings()(input_ids)
+        image_mask = (input_ids == self.vlm.config.image_token_id).unsqueeze(-1).expand_as(inputs_embeds)
+        inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+        return inputs_embeds, image_mask
+
     def _encode(
         self,
         pixel_values: torch.Tensor,
         image_grid_thw: torch.Tensor,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        if not hasattr(self, "_encode_fn"):
-            self._encode_pixel_values = torch.empty_like(pixel_values)
-            self._encode_image_grid_thw = torch.empty_like(image_grid_thw)
-
+        def make_fn(b):
             def encode_fn():
-                pixels = self._encode_pixel_values.type(self.vlm.model.visual.dtype)
-                return self.vlm.model.visual(pixels, grid_thw=self._encode_image_grid_thw)
+                pixels = b["pixel_values"].type(self.vlm.model.visual.dtype)
+                return self.vlm.model.visual(pixels, grid_thw=b["image_grid_thw"])
+            return encode_fn
 
-            self._encode_fn = encode_fn
-
-        self._encode_pixel_values.copy_(pixel_values)
-        self._encode_image_grid_thw.copy_(image_grid_thw)
-
-        return self._dispatch_compiled(self._encode_fn, "_compiled_encode_fn")
+        return self._compiled_step("encode", {
+            "pixel_values": pixel_values,
+            "image_grid_thw": image_grid_thw,
+        }, make_fn)
 
     def _prefill(
         self,
@@ -194,44 +241,29 @@ class FlashDriveBaseMixin:
         deepstack_image_embeds: list[torch.Tensor],
         streaming_attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if not hasattr(self, "_prefill_fn"):
-            self._prefill_inputs_embeds = torch.empty_like(inputs_embeds)
-            self._prefill_position_ids = torch.empty_like(position_ids)
-            self._prefill_cache_position = torch.empty_like(cache_position)
-            self._prefill_visual_pos_masks = torch.empty_like(visual_pos_masks)
-            self._prefill_deepstack_embeds = [torch.empty_like(e) for e in deepstack_image_embeds]
-
-            if streaming_attention_mask is not None:
-                self._prefill_streaming_attention_mask = torch.empty_like(streaming_attention_mask)
-            else:
-                self._prefill_streaming_attention_mask = None
-
+        def make_fn(b):
             def prefill_fn():
                 hidden = self.vlm.model.language_model(
-                    inputs_embeds=self._prefill_inputs_embeds,
-                    position_ids=self._prefill_position_ids,
+                    inputs_embeds=b["inputs_embeds"],
+                    position_ids=b["position_ids"],
                     past_key_values=self._past_key_values,
-                    cache_position=self._prefill_cache_position,
-                    visual_pos_masks=self._prefill_visual_pos_masks,
-                    deepstack_visual_embeds=self._prefill_deepstack_embeds,
-                    streaming_attention_mask=self._prefill_streaming_attention_mask,
+                    cache_position=b["cache_position"],
+                    visual_pos_masks=b["visual_pos_masks"],
+                    deepstack_visual_embeds=b["deepstack_embeds"],
+                    streaming_attention_mask=b["streaming_mask"],
                     use_cache=True,
                 ).last_hidden_state[:, -1]
                 return self.vlm.lm_head(hidden)
+            return prefill_fn
 
-            self._prefill_fn = prefill_fn
-
-        self._prefill_inputs_embeds.copy_(inputs_embeds)
-        self._prefill_position_ids.copy_(position_ids)
-        self._prefill_cache_position.copy_(cache_position)
-        self._prefill_visual_pos_masks.copy_(visual_pos_masks)
-        for buf, emb in zip(self._prefill_deepstack_embeds, deepstack_image_embeds):
-            buf.copy_(emb)
-
-        if streaming_attention_mask is not None and self._prefill_streaming_attention_mask is not None:
-            self._prefill_streaming_attention_mask.copy_(streaming_attention_mask)
-
-        return self._dispatch_compiled(self._prefill_fn, "_compiled_prefill_fn")
+        return self._compiled_step("prefill", {
+            "inputs_embeds": inputs_embeds,
+            "position_ids": position_ids,
+            "cache_position": cache_position,
+            "visual_pos_masks": visual_pos_masks,
+            "deepstack_embeds": deepstack_image_embeds,
+            "streaming_mask": streaming_attention_mask,
+        }, make_fn)
 
     def _decode(
         self,
@@ -240,38 +272,23 @@ class FlashDriveBaseMixin:
         cache_position: torch.Tensor,
         mode: str = "streaming",
     ) -> torch.Tensor:
-        fn_attr = f"_decode_fn_{mode}"
-        compiled_attr = f"_compiled_decode_fn_{mode}"
-        input_ids_attr = f"_decode_input_ids_{mode}"
-        pos_ids_attr = f"_decode_position_ids_{mode}"
-        cache_pos_attr = f"_decode_cache_position_{mode}"
-
-        if not hasattr(self, fn_attr):
-            setattr(self, input_ids_attr, torch.empty_like(input_ids))
-            setattr(self, pos_ids_attr, torch.empty_like(position_ids))
-            setattr(self, cache_pos_attr, torch.empty_like(cache_position))
-
-            decode_input_ids = getattr(self, input_ids_attr)
-            decode_position_ids = getattr(self, pos_ids_attr)
-            decode_cache_position = getattr(self, cache_pos_attr)
-
+        def make_fn(b):
             def decode_fn():
                 hidden = self.vlm.model.language_model(
-                    input_ids=decode_input_ids,
-                    position_ids=decode_position_ids,
+                    input_ids=b["input_ids"],
+                    position_ids=b["position_ids"],
                     past_key_values=self._past_key_values,
-                    cache_position=decode_cache_position,
+                    cache_position=b["cache_position"],
                     use_cache=True,
                 ).last_hidden_state[:, -1]
                 return self.vlm.lm_head(hidden)
+            return decode_fn
 
-            setattr(self, fn_attr, decode_fn)
-
-        getattr(self, input_ids_attr).copy_(input_ids)
-        getattr(self, pos_ids_attr).copy_(position_ids)
-        getattr(self, cache_pos_attr).copy_(cache_position)
-
-        return self._dispatch_compiled(getattr(self, fn_attr), compiled_attr)
+        return self._compiled_step(f"decode_{mode}", {
+            "input_ids": input_ids,
+            "position_ids": position_ids,
+            "cache_position": cache_position,
+        }, make_fn)
 
     def _action(
         self,
@@ -284,28 +301,18 @@ class FlashDriveBaseMixin:
         mode: str = "streaming",
         diffusion_kwargs: dict[str, Any] | None = None,
     ) -> torch.Tensor:
-        fn_attr = f"_action_fn_{mode}"
-        compiled_attr = f"_compiled_action_fn_{mode}"
-        pos_ids_attr = f"_action_position_ids_{mode}"
-        attn_mask_attr = f"_action_attention_mask_{mode}"
-        cache_pos_attr = f"_action_cache_position_{mode}"
+        # Noise is freshly sampled each call (not copied from an input), so it lives
+        # outside _compiled_step's input buffers; the closure captures it once.
         noise_attr = f"_action_noise_{mode}"
-
-        if not hasattr(self, fn_attr):
-            setattr(self, pos_ids_attr, torch.empty_like(position_ids))
-            setattr(self, attn_mask_attr, torch.empty_like(attention_mask))
-            setattr(self, cache_pos_attr, torch.empty_like(cache_position))
+        if not hasattr(self, noise_attr):
             setattr(self, noise_attr, torch.empty(
                 total_samples, *self.action_space.get_action_space_dims(), device=device, dtype=torch.bfloat16
             ))
+        action_noise = getattr(self, noise_attr)
 
+        def make_fn(b):
             expert_kwargs = {"is_causal": False} if self.config.expert_non_causal_attention else {}
             action_dims = self.action_space.get_action_space_dims()
-
-            action_position_ids = getattr(self, pos_ids_attr)
-            action_attention_mask = getattr(self, attn_mask_attr)
-            action_cache_position = getattr(self, cache_pos_attr)
-            action_noise = getattr(self, noise_attr)
 
             def step_fn(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
                 action_embeds = self.action_in_proj(x, t)
@@ -314,10 +321,10 @@ class FlashDriveBaseMixin:
 
                 hidden = self.expert(
                     inputs_embeds=action_embeds,
-                    position_ids=action_position_ids,
+                    position_ids=b["position_ids"],
                     past_key_values=self._past_key_values,
-                    attention_mask=action_attention_mask,
-                    cache_position=action_cache_position,
+                    attention_mask=b["attention_mask"],
+                    cache_position=b["cache_position"],
                     use_cache=True,
                     **expert_kwargs,
                 ).last_hidden_state[:, -num_action_tokens:]
@@ -332,16 +339,15 @@ class FlashDriveBaseMixin:
                     return_all_steps=False,
                     **(diffusion_kwargs or {}),
                 )
+            return action_fn
 
-            setattr(self, fn_attr, action_fn)
+        action_noise.normal_()
 
-        getattr(self, pos_ids_attr).copy_(position_ids)
-        getattr(self, attn_mask_attr).copy_(attention_mask)
-        getattr(self, cache_pos_attr).copy_(cache_position)
-
-        getattr(self, noise_attr).normal_()
-
-        return self._dispatch_compiled(getattr(self, fn_attr), compiled_attr)
+        return self._compiled_step(f"action_{mode}", {
+            "position_ids": position_ids,
+            "attention_mask": attention_mask,
+            "cache_position": cache_position,
+        }, make_fn)
 
     # =========================== Shared rollout phases ===========================
 
@@ -468,8 +474,6 @@ class FlashDriveBaseMixin:
         num_traj_samples: int,
         num_traj_sets: int,
         diffusion_kwargs: dict[str, Any] | None,
-        fuse_qkv: bool = False,
-        fuse_gate_up: bool = False,
         **kwargs: Any,
     ):
         self._torch_compile = torch_compile
@@ -478,7 +482,7 @@ class FlashDriveBaseMixin:
         # "streaming" mode. This matches the original FlashDrive behaviour exactly.
         patch_mode = "non_streaming" if (not streaming and not dflash) else "streaming"
         if torch_compile and not hasattr(self, "_patched_for_compile"):
-            patch_for_torch_compile(self, mode=patch_mode, fuse_qkv=fuse_qkv, fuse_gate_up=fuse_gate_up)
+            patch_for_torch_compile(self, mode=patch_mode)
             self._patched_for_compile = True
         if dflash:
             self._ensure_dflash_refs()
@@ -538,10 +542,8 @@ class FlashDriveBaseMixin:
             input_ids = input_ids[:, first_vision_start:]
             cache_position = self._create_cache_position().to(device)
             seq_len = input_ids.shape[1]
-            inputs_embeds = self.vlm.model.get_input_embeddings()(input_ids)
             image_embeds, deepstack_image_embeds = self._encode(pixel_values, image_grid_thw)
-            image_mask = (input_ids == self.vlm.config.image_token_id).unsqueeze(-1).expand_as(inputs_embeds)
-            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+            inputs_embeds, image_mask = self._embed_tokens_with_images(input_ids, image_embeds)
             prefill_position_ids = self._cached_position_ids
             prefill_streaming_mask = self._ensure_streaming_attention_mask(cache_position, device)
             rope_deltas = None
@@ -550,10 +552,8 @@ class FlashDriveBaseMixin:
             position_ids, rope_deltas = self.vlm.model.get_rope_index(
                 input_ids, image_grid_thw, None, None
             )
-            inputs_embeds = self.vlm.model.get_input_embeddings()(input_ids)
             image_embeds, deepstack_image_embeds = self._encode(pixel_values, image_grid_thw)
-            image_mask = (input_ids == self.vlm.config.image_token_id).unsqueeze(-1).expand_as(inputs_embeds)
-            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+            inputs_embeds, image_mask = self._embed_tokens_with_images(input_ids, image_embeds)
             cache_position = torch.arange(seq_len, device=device)
             prefill_position_ids = position_ids
             prefill_streaming_mask = None
@@ -655,8 +655,6 @@ class FlashDriveBaseMixin:
         num_traj_samples: int = 6,
         num_traj_sets: int = 1,
         diffusion_kwargs: dict[str, Any] | None = None,
-        fuse_qkv: bool = False,
-        fuse_gate_up: bool = False,
         torch_compile: str = "max-autotune",
         **kwargs: Any,
     ):
@@ -672,7 +670,5 @@ class FlashDriveBaseMixin:
             num_traj_samples=num_traj_samples,
             num_traj_sets=num_traj_sets,
             diffusion_kwargs=diffusion_kwargs,
-            fuse_qkv=fuse_qkv,
-            fuse_gate_up=fuse_gate_up,
             **kwargs,
         )

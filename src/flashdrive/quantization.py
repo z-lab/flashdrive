@@ -19,6 +19,23 @@ import paroquant_kernels  # noqa: F401 - registers torch.ops.rotation.rotate
 
 logger = logging.getLogger(__name__)
 
+_apply_awq_marlin_linear = None
+
+
+def _marlin_linear_fn():
+    """Lazily import and cache vLLM's Marlin AWQ kernel.
+
+    Kept out of module import so ``import flashdrive`` doesn't require vLLM; cached
+    here so the (heavy) import doesn't re-run on every ``MarlinW4A8Linear.forward``.
+    """
+    global _apply_awq_marlin_linear
+    if _apply_awq_marlin_linear is None:
+        from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+            apply_awq_marlin_linear,
+        )
+        _apply_awq_marlin_linear = apply_awq_marlin_linear
+    return _apply_awq_marlin_linear
+
 
 class Rotation(nn.Module):
     def __init__(
@@ -75,41 +92,24 @@ class WQLinear(nn.Module):
     AWQ-GEMM forward path lived here but is unreachable at inference.)
     """
 
-    def __init__(self, w_bit, group_size, in_features, out_features, bias, dtype=torch.float16):
+    def __init__(self, w_bit, group_size, in_features, out_features):
         super().__init__()
         if w_bit != 4:
             raise NotImplementedError("Only 4-bit weights are supported.")
         self.in_features = in_features
         self.out_features = out_features
-        self.w_bit = w_bit
         self.group_size = group_size if group_size != -1 else in_features
-        self.bias = None
 
 
 class RotateLinearInt4(nn.Module):
 
-    def __init__(
-        self,
-        in_feat,
-        out_feat,
-        bias,
-        dtype,
-        rotation_angles=None,
-        rotation_pairs=None,
-        channel_scales=None,
-    ):
+    def __init__(self, in_feat, out_feat):
         super().__init__()
         self.in_features = in_feat
         self.out_features = out_feat
-        self.rotation = Rotation(
-            in_feat,
-            rotation_angles=rotation_angles,
-            rotation_pairs=rotation_pairs,
-            channel_scales=channel_scales,
-        )
-        self.qlinear = WQLinear(
-            4, 128, self.in_features, self.out_features, bias, dtype=dtype
-        )
+        # Rotation/qlinear buffers start at defaults and are filled from the checkpoint.
+        self.rotation = Rotation(in_feat)
+        self.qlinear = WQLinear(4, 128, self.in_features, self.out_features)
 
     @torch.no_grad()
     def forward(self, x):
@@ -184,10 +184,7 @@ class MarlinW4A8Linear(nn.Module):
 
     @torch.no_grad()
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-            apply_awq_marlin_linear,
-        )
-        return apply_awq_marlin_linear(
+        return _marlin_linear_fn()(
             input=x,
             weight=self.qweight,
             weight_scale=self.scales,
@@ -204,23 +201,15 @@ class MarlinW4A8Linear(nn.Module):
         )
 
 
-def _get_alpamayo_layers(model, target="vlm"):
-    if target == "expert":
-        return model.expert.layers
-    return model.vlm.model.language_model.layers
-
-
-def _iter_linears(module, prefix=""):
+def _iter_linears(module):
     for name, child in module.named_children():
-        full = f"{prefix}.{name}" if prefix else name
         if isinstance(child, nn.Linear):
-            yield full, module, name, child
-        yield from _iter_linears(child, full)
+            yield module, name, child
+        yield from _iter_linears(child)
 
 
-def _wrap_rotate_linears(model, target="vlm"):
-    layers = _get_alpamayo_layers(model, target)
-    for layer in layers:
+def _wrap_rotate_linears(model):
+    for layer in model.vlm.model.language_model.layers:
         for name, child in layer.named_children():
             for sub_name, sub_child in child.named_children():
                 if isinstance(sub_child, RotateLinearInt4):
@@ -229,30 +218,28 @@ def _wrap_rotate_linears(model, target="vlm"):
 
 def replace_linears_with_rotate_linear(
     model,
-    target="vlm",
     ignore_suffix: tuple[str, ...] = ("lm_head",),
 ):
-    layers = _get_alpamayo_layers(model, target)
-    for layer in layers:
-        for full_name, parent, child_name, linear in list(_iter_linears(layer)):
+    for layer in model.vlm.model.language_model.layers:
+        for parent, child_name, linear in list(_iter_linears(layer)):
             if child_name in ignore_suffix:
                 continue
             rotate_linear = RotateLinearInt4(
                 in_feat=linear.in_features,
                 out_feat=linear.out_features,
-                bias=linear.bias is not None,
-                dtype=torch.float16,
             )
             setattr(parent, child_name, rotate_linear)
 
 
-def build_marlin_modules(model, target: str = "vlm") -> int:
-    """Replace ``target`` linears with RotateLinearInt4 + MarlinW4A8Linear (structure only).
+def build_marlin_modules(model) -> int:
+    """Replace the VLM language-model linears with RotateLinearInt4 + MarlinW4A8Linear.
 
-    The model is expected to be already prepared by the caller (e.g. flashdrive-applied
-    and compile-patched). Returns the number of Marlin layers created.
+    Structure only (empty buffers) — the model is expected to be already prepared by
+    the caller (e.g. flashdrive-applied and compile-patched), and weights are loaded
+    afterwards. The action expert stays in unquantized bf16 by design. Returns the
+    number of Marlin layers created.
     """
-    replace_linears_with_rotate_linear(model, target=target)
+    replace_linears_with_rotate_linear(model)
 
     n_marlin = 0
     for _, mod in model.named_modules():
@@ -261,7 +248,7 @@ def build_marlin_modules(model, target: str = "vlm") -> int:
             mod.qlinear = MarlinW4A8Linear(wq.in_features, wq.out_features, wq.group_size)
             n_marlin += 1
 
-    _wrap_rotate_linears(model, target=target)
+    _wrap_rotate_linears(model)
     return n_marlin
 
 
@@ -320,9 +307,9 @@ def load_paroquant_pretrained(
 
     model = model_cls.from_pretrained(base_model_path, dtype=dtype)
     model = apply_flashdrive(model)
-    patch_for_torch_compile(model, mode=mode, fuse_qkv=False, fuse_gate_up=False)
+    patch_for_torch_compile(model, mode=mode)
 
-    build_marlin_modules(model, target="vlm")
+    build_marlin_modules(model)
     model._patched_for_compile = True
 
     load_marlin_state_dict(model, save_path)

@@ -5,9 +5,9 @@ FlashDrive is applied as a runtime patch: the original Alpamayo model classes
 :func:`apply_flashdrive` synthesizes a subclass that mixes the feature patches
 ahead of the original class in the MRO. Each feature lives in its own module:
 
-* :class:`flashdrive.base.FlashDriveBaseMixin` — shared scaffold
-* :class:`flashdrive.streaming_patch.StreamingMixin` — streaming
-* :class:`flashdrive.dflash_patch.DFlashMixin` — speculative decoding
+* :class:`flashdrive._base.FlashDriveBaseMixin` — shared scaffold
+* :class:`flashdrive.streaming.StreamingMixin` — streaming
+* :class:`flashdrive.dflash.DFlashMixin` — speculative decoding
 """
 
 from flashdrive._base import FlashDriveBaseMixin
@@ -30,10 +30,8 @@ class FlashDriveMixin(FlashDriveBaseMixin, StreamingMixin, DFlashMixin):
 
 def apply_flashdrive(
     model, *,
-    model_version: str = "v1",
     num_views=4,
     num_frames_per_view=4,
-    num_image_tokens_per_frame=180,
 ):
     """Apply FlashDrive optimizations to any ReasoningVLA model.
 
@@ -60,7 +58,6 @@ def apply_flashdrive(
         model_version=model_version,
         num_views=num_views,
         num_frames_per_view=num_frames_per_view,
-        num_image_tokens_per_frame=num_image_tokens_per_frame,
     )
     # Add euler_with_cache support to the model's diffusion (for action caching).
     if getattr(model, "diffusion", None) is not None:

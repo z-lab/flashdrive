@@ -55,17 +55,10 @@ def sample_tokens(
 ) -> torch.Tensor:
     bsz, seq_len, vocab_size = logits.shape
 
-    if logits_processor is not None:
-        if isinstance(logits_processor, _TrajectoryTokenMask):
-            offset = logits_processor.traj_token_offset
-            size = logits_processor.traj_vocab_size
-            logits[:, :, offset : offset + size] = float("-inf")
-        else:
-            processed_logits = []
-            for pos in range(seq_len):
-                pos_logits = logits_processor(None, logits[:, pos, :])
-                processed_logits.append(pos_logits)
-            logits = torch.stack(processed_logits, dim=1)
+    if isinstance(logits_processor, _TrajectoryTokenMask):
+        offset = logits_processor.traj_token_offset
+        size = logits_processor.traj_vocab_size
+        logits[:, :, offset : offset + size] = float("-inf")
 
     if temperature < 1e-5:
         return torch.argmax(logits, dim=-1)
@@ -76,18 +69,16 @@ def sample_tokens(
 
 
 class _TrajectoryTokenMask(LogitsProcessor):
+    """Holds the trajectory-token span that `sample_tokens` masks to -inf.
+
+    Subclasses `LogitsProcessor` only as a sentinel type; the masking is applied
+    inline (vectorized) in `sample_tokens` rather than via a `__call__`.
+    """
+
     def __init__(self, traj_token_offset: int, traj_vocab_size: int):
         super().__init__()
         self.traj_token_offset = traj_token_offset
         self.traj_vocab_size = traj_vocab_size
-
-    def __call__(
-        self, input_ids: torch.LongTensor | None, scores: torch.FloatTensor
-    ) -> torch.FloatTensor:
-        scores[:, self.traj_token_offset : self.traj_token_offset + self.traj_vocab_size] = float(
-            "-inf"
-        )
-        return scores
 
 
 def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
@@ -383,7 +374,6 @@ class DFlashMixin:
         self._draft_model = draft_model
         self._dflash_block_size = getattr(draft_model, "block_size", block_size)
         self._dflash_context_len = getattr(draft_model, "context_len", context_len)
-        logger.info(f"DFlash configured: block_size={self._dflash_block_size}, context_len={self._dflash_context_len}")
 
         if target_layer_ids is not None:
             self._dflash_target_layer_ids = target_layer_ids
@@ -412,6 +402,7 @@ class DFlashMixin:
 
         logger.info(
             f"DFlash configured: block_size={self._dflash_block_size}, "
+            f"context_len={self._dflash_context_len}, "
             f"target_layers={self._dflash_target_layer_ids}, "
             f"mask_token_id={self._dflash_mask_token_id}"
         )
@@ -436,46 +427,31 @@ class DFlashMixin:
         deepstack_image_embeds: list[torch.Tensor],
         streaming_attention_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if not hasattr(self, "_dflash_prefill_fn"):
-            self._dp_inputs_embeds = torch.empty_like(inputs_embeds)
-            self._dp_position_ids = torch.empty_like(position_ids)
-            self._dp_cache_position = torch.empty_like(cache_position)
-            self._dp_visual_pos_masks = torch.empty_like(visual_pos_masks)
-            self._dp_deepstack_embeds = [torch.empty_like(e) for e in deepstack_image_embeds]
-
-            if streaming_attention_mask is not None:
-                self._dp_streaming_attention_mask = torch.empty_like(streaming_attention_mask)
-            else:
-                self._dp_streaming_attention_mask = None
-
+        def make_fn(b):
             def dflash_prefill_fn():
                 output = self.vlm.model.language_model(
-                    inputs_embeds=self._dp_inputs_embeds,
-                    position_ids=self._dp_position_ids,
+                    inputs_embeds=b["inputs_embeds"],
+                    position_ids=b["position_ids"],
                     past_key_values=self._past_key_values,
-                    cache_position=self._dp_cache_position,
-                    visual_pos_masks=self._dp_visual_pos_masks,
-                    deepstack_visual_embeds=self._dp_deepstack_embeds,
-                    streaming_attention_mask=self._dp_streaming_attention_mask,
+                    cache_position=b["cache_position"],
+                    visual_pos_masks=b["visual_pos_masks"],
+                    deepstack_visual_embeds=b["deepstack_embeds"],
+                    streaming_attention_mask=b["streaming_mask"],
                     use_cache=True,
                 )
                 logits = self.vlm.lm_head(output.last_hidden_state[:, -1])
                 context = torch.cat(output.hidden_states, dim=-1)[:, -self._dflash_context_len:, :]
                 return logits, context
+            return dflash_prefill_fn
 
-            self._dflash_prefill_fn = dflash_prefill_fn
-
-        self._dp_inputs_embeds.copy_(inputs_embeds)
-        self._dp_position_ids.copy_(position_ids)
-        self._dp_cache_position.copy_(cache_position)
-        self._dp_visual_pos_masks.copy_(visual_pos_masks)
-        for buf, emb in zip(self._dp_deepstack_embeds, deepstack_image_embeds):
-            buf.copy_(emb)
-
-        if streaming_attention_mask is not None and self._dp_streaming_attention_mask is not None:
-            self._dp_streaming_attention_mask.copy_(streaming_attention_mask)
-
-        return self._dispatch_compiled(self._dflash_prefill_fn, "_compiled_dflash_prefill_fn")
+        return self._compiled_step("dflash_prefill", {
+            "inputs_embeds": inputs_embeds,
+            "position_ids": position_ids,
+            "cache_position": cache_position,
+            "visual_pos_masks": visual_pos_masks,
+            "deepstack_embeds": deepstack_image_embeds,
+            "streaming_mask": streaming_attention_mask,
+        }, make_fn)
 
     def _dflash_verify(
         self,
@@ -484,39 +460,25 @@ class DFlashMixin:
         cache_position: torch.Tensor,
         mode: str = "streaming",
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        fn_attr = f"_dflash_verify_fn_{mode}"
-        compiled_attr = f"_compiled_dflash_verify_fn_{mode}"
-        input_ids_attr = f"_dflash_verify_input_ids_{mode}"
-        pos_ids_attr = f"_dflash_verify_position_ids_{mode}"
-        cache_pos_attr = f"_dflash_verify_cache_position_{mode}"
-
-        if not hasattr(self, fn_attr):
-            setattr(self, input_ids_attr, torch.empty_like(input_ids))
-            setattr(self, pos_ids_attr, torch.empty_like(position_ids))
-            setattr(self, cache_pos_attr, torch.empty_like(cache_position))
-            verify_input_ids = getattr(self, input_ids_attr)
-            verify_position_ids = getattr(self, pos_ids_attr)
-            verify_cache_position = getattr(self, cache_pos_attr)
-
+        def make_fn(b):
             def verify_fn():
                 output = self._dflash_language_model(
-                    input_ids=verify_input_ids,
-                    position_ids=verify_position_ids,
+                    input_ids=b["input_ids"],
+                    position_ids=b["position_ids"],
                     past_key_values=self._past_key_values,
-                    cache_position=verify_cache_position,
+                    cache_position=b["cache_position"],
                     use_cache=True,
                 )
                 logits = self._dflash_lm_head(output.last_hidden_state)
                 context = torch.cat(output.hidden_states, dim=-1)
                 return logits, context
+            return verify_fn
 
-            setattr(self, fn_attr, verify_fn)
-
-        getattr(self, input_ids_attr).copy_(input_ids)
-        getattr(self, pos_ids_attr).copy_(position_ids)
-        getattr(self, cache_pos_attr).copy_(cache_position)
-
-        return self._dispatch_compiled(getattr(self, fn_attr), compiled_attr)
+        return self._compiled_step(f"dflash_verify_{mode}", {
+            "input_ids": input_ids,
+            "position_ids": position_ids,
+            "cache_position": cache_position,
+        }, make_fn)
 
     def _dflash_draft(
         self,
@@ -524,35 +486,26 @@ class DFlashMixin:
         target_context: torch.Tensor,
         position_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if not hasattr(self, "_dflash_draft_fn"):
-            self._dflash_draft_block_ids = torch.empty_like(block_output_ids)
-            self._dflash_draft_context = torch.empty_like(target_context)
-            self._dflash_draft_pos_ids = torch.empty_like(position_ids)
-
-            draft_block_ids = self._dflash_draft_block_ids
-            draft_context = self._dflash_draft_context
-            draft_pos_ids = self._dflash_draft_pos_ids
-
+        def make_fn(b):
             def draft_fn():
-                noise = self._dflash_embed_tokens(draft_block_ids)
+                noise = self._dflash_embed_tokens(b["block_ids"])
                 hidden = self._draft_model(
-                    target_hidden=draft_context,
+                    target_hidden=b["context"],
                     noise_embedding=noise,
-                    position_ids=draft_pos_ids,
+                    position_ids=b["pos_ids"],
                     past_key_values=None,
                     use_cache=False,
                     is_causal=False,
                 )
                 logits = self._dflash_lm_head(hidden[:, 1:, :])
                 return hidden, logits
+            return draft_fn
 
-            self._dflash_draft_fn = draft_fn
-
-        self._dflash_draft_block_ids.copy_(block_output_ids)
-        self._dflash_draft_context.copy_(target_context)
-        self._dflash_draft_pos_ids.copy_(position_ids)
-
-        return self._dispatch_compiled(self._dflash_draft_fn, "_compiled_dflash_draft_fn")
+        return self._compiled_step("dflash_draft", {
+            "block_ids": block_output_ids,
+            "context": target_context,
+            "pos_ids": position_ids,
+        }, make_fn)
 
     def _dflash_traj_forward(
         self,
@@ -561,37 +514,22 @@ class DFlashMixin:
         cache_position: torch.Tensor,
         mode: str = "non_streaming",
     ) -> None:
-        fn_attr = f"_traj_fwd_fn_{mode}"
-        compiled_attr = f"_compiled_traj_fwd_{mode}"
-        ids_attr = f"_traj_fwd_ids_{mode}"
-        pos_attr = f"_traj_fwd_pos_{mode}"
-        cache_pos_attr = f"_traj_fwd_cache_pos_{mode}"
-
-        if not hasattr(self, fn_attr):
-            setattr(self, ids_attr, torch.empty_like(traj_token_id))
-            setattr(self, pos_attr, torch.empty_like(position_ids))
-            setattr(self, cache_pos_attr, torch.empty_like(cache_position))
-
-            fwd_ids = getattr(self, ids_attr)
-            fwd_pos = getattr(self, pos_attr)
-            fwd_cache_pos = getattr(self, cache_pos_attr)
-
+        def make_fn(b):
             def traj_fwd_fn():
                 self._dflash_language_model(
-                    input_ids=fwd_ids,
-                    position_ids=fwd_pos,
+                    input_ids=b["ids"],
+                    position_ids=b["pos"],
                     past_key_values=self._past_key_values,
-                    cache_position=fwd_cache_pos,
+                    cache_position=b["cache_pos"],
                     use_cache=True,
                 )
+            return traj_fwd_fn
 
-            setattr(self, fn_attr, traj_fwd_fn)
-
-        getattr(self, ids_attr).copy_(traj_token_id)
-        getattr(self, pos_attr).copy_(position_ids)
-        getattr(self, cache_pos_attr).copy_(cache_position)
-
-        self._dispatch_compiled(getattr(self, fn_attr), compiled_attr)
+        self._compiled_step(f"dflash_traj_forward_{mode}", {
+            "ids": traj_token_id,
+            "pos": position_ids,
+            "cache_pos": cache_position,
+        }, make_fn)
 
     # =========================== Speculative decode loop ===========================
 
