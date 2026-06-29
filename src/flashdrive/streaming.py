@@ -115,7 +115,7 @@ def create_streaming_attention_mask_sdpa(
 class StreamingMixin:
     """FlashDrive streaming-inference behaviour (vision frame caching)."""
 
-    def _retrieve_streaming_related_inputs(self, input_ids):
+    def _retrieve_streaming_inputs(self, input_ids):
         """
         Returns vision and trajectory token ranges for streaming.
 
@@ -236,7 +236,7 @@ class StreamingMixin:
             vision_start_end_ids_ranges,
             image_token_ids_ranges,
             traj_and_text_ids_range
-        ) = self._retrieve_streaming_related_inputs(input_ids[:1])
+        ) = self._retrieve_streaming_inputs(input_ids[:1])
         cache_position = self._create_cache_position().to(device)
 
         self._cached_position_ids = position_ids
