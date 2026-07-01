@@ -10,13 +10,13 @@ ahead of the original class in the MRO. Each feature lives in its own module:
 * :class:`flashdrive.dflash.DFlashMixin` — speculative decoding
 """
 
+import torch
 from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
 from alpamayo_r1.models.alpamayo_r1 import AlpamayoR1 as Alpamayo1
 
 from flashdrive._base import FlashDriveBaseMixin
 from flashdrive.dflash import DFlashMixin
 from flashdrive.diffusion import apply_diffusion_cache_patch
-from flashdrive.quantization import load_paroquant_pretrained
 from flashdrive.streaming import StreamingMixin
 
 
@@ -40,7 +40,7 @@ def apply_flashdrive(
     Usage:
         model = AlpamayoR1.from_pretrained(...)
         model = apply_flashdrive(model)
-        model.sample_trajectories_from_flashdrive(data, streaming=True)
+        model.sample_trajectories_from_flashdrive(data)
     """
     if isinstance(model, Alpamayo1):
         model_version = "v1"
@@ -79,4 +79,36 @@ def apply_flashdrive(
     return model
 
 
-__all__ = ["apply_flashdrive", "FlashDriveMixin", "load_paroquant_pretrained"]
+def load_flashdrive_model(
+    base_model_path: str,
+    paro_path: str,
+    dflash_path: str,
+    *,
+    model_cls,
+    device: str = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
+):
+    """Load the fully-optimized FlashDrive model in one call.
+
+    Builds the streaming FlashDrive stack on ``base_model_path``, swaps in the W4A8
+    Marlin modules and loads the PARO weights from ``paro_path``, fuses the action
+    expert's projections, and attaches the DFlash draft model from ``dflash_path``.
+    """
+    from flashdrive._patches import fuse_expert_projections, patch_for_torch_compile
+    from flashdrive.dflash import setup_dflash_for_model
+    from flashdrive.quantization import build_marlin_modules, load_marlin_state_dict
+
+    model = model_cls.from_pretrained(base_model_path, dtype=dtype)
+    model = apply_flashdrive(model)
+    patch_for_torch_compile(model, mode="streaming")
+    build_marlin_modules(model)
+    model._patched_for_compile = True
+    load_marlin_state_dict(model, paro_path)
+    model = model.to(device).eval()
+
+    fuse_expert_projections(model)
+    setup_dflash_for_model(model, dflash_path)
+    return model
+
+
+__all__ = ["apply_flashdrive", "FlashDriveMixin", "load_flashdrive_model"]

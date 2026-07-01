@@ -1,10 +1,11 @@
 """ParoQuant W4A8 (INT4 weight + INT8 activation) quantization for inference.
 
 Self-contained: the rotation + quantized linear modules, the surgery that swaps a
-model's linears for the Marlin W4A8 path, the checkpoint weight loader, and the
-top-level ``load_paroquant_pretrained`` orchestrator. Built on the external
-``paroquant`` package's rotation CUDA kernel (``torch.ops.rotation.rotate``,
-registered by importing ``paroquant.kernels.cuda``) and vLLM's Marlin kernels.
+model's linears for the Marlin W4A8 path (``build_marlin_modules``), and the
+checkpoint weight loader (``load_marlin_state_dict``). The end-to-end orchestration
+lives in :func:`flashdrive.load_flashdrive_model`. Built on the external ``paroquant``
+package's rotation CUDA kernel (``torch.ops.rotation.rotate``, registered by importing
+``paroquant.kernels.cuda``) and vLLM's Marlin kernels.
 
 The checkpoint-production / export path (WQLinear -> AWQ -> Marlin conversion,
 saving) is not part of inference and has been removed.
@@ -286,42 +287,4 @@ def load_marlin_state_dict(model, save_path: str) -> None:
     del sd
 
 
-def load_paroquant_pretrained(
-    save_path: str,
-    base_model_path: str,
-    *,
-    model_cls=None,
-    mode: str = "streaming",
-    device: str = "cuda",
-    dtype: torch.dtype = torch.bfloat16,
-):
-    """Load a saved W4A8 (PARO Marlin) Alpamayo model, FlashDrive-applied and ready.
-
-    Applies FlashDrive + the torch.compile patches to the base model, then swaps in
-    the quantized modules and loads the weights from ``save_path`` (a local dir or HF
-    repo). Reconstructs the exact module tree (RotateLinearInt4 + MarlinW4A8Linear for
-    the VLM, unfused nn.Linear for the expert).
-    """
-    from flashdrive import apply_flashdrive
-    from flashdrive._patches import patch_for_torch_compile
-
-    if model_cls is None:
-        from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
-
-        model_cls = Alpamayo1_5
-
-    model = model_cls.from_pretrained(base_model_path, dtype=dtype)
-    model = apply_flashdrive(model)
-    patch_for_torch_compile(model, mode=mode)
-
-    build_marlin_modules(model)
-    model._patched_for_compile = True
-
-    load_marlin_state_dict(model, save_path)
-
-    model = model.to(device)
-    model.eval()
-    return model
-
-
-__all__ = ["build_marlin_modules", "load_marlin_state_dict", "load_paroquant_pretrained"]
+__all__ = ["build_marlin_modules", "load_marlin_state_dict"]

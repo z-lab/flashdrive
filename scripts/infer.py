@@ -10,12 +10,11 @@ import time
 import numpy as np
 import torch
 
-from flashdrive import data_utils, load_paroquant_pretrained
+from flashdrive import data_utils, load_flashdrive_model
+from flashdrive.streaming import convert_to_streaming_window
 
-# Imports flashdrive._patches for fuse_expert_projections and, as a side effect, the
-# torch 2.9 Conv3D fix used by the baseline path too.
-from flashdrive._patches import fuse_expert_projections
-from flashdrive.dflash import setup_dflash_for_model
+# Importing flashdrive applies, as a side effect, the torch 2.9 Conv3D->Linear fix
+# (in flashdrive._patches) that the baseline path relies on too.
 
 logging.basicConfig(
     level=logging.INFO,
@@ -116,7 +115,7 @@ def create_inputs(processor, num_windows, clip_id, t0_us, time_step_us, streamin
             "ego_future_rot": data["ego_future_rot"],
         }
         if streaming and window_idx > 0:
-            model_inputs = data_utils.convert_to_streaming_window(
+            model_inputs = convert_to_streaming_window(
                 model_inputs, vision_start_token_id, vision_end_token_id
             )
         inputs_list.append(model_inputs)
@@ -144,8 +143,6 @@ def run_inference(args, model, model_inputs, streaming, _logging=True):
         else:
             pred_xyz, pred_rot, extra = model.sample_trajectories_from_flashdrive(
                 data=helper.to_device(model_inputs, "cuda"),
-                streaming=True,
-                dflash=True,
                 num_traj_samples=args.num_traj_samples,
                 max_new_tokens=MAX_NEW_TOKENS,
                 return_extra=True,
@@ -212,17 +209,15 @@ def build_model(args):
         model.eval()
         return model
 
-    # Optimized: W4A8 (PARO) + FlashDrive patches + expert fusion + DFlash drafting.
-    model = load_paroquant_pretrained(
+    # Optimized: W4A8 (PARO) + FlashDrive patches + expert fusion + DFlash drafting,
+    # all wired up in one call.
+    return load_flashdrive_model(
         base_model_path=args.model_path,
-        save_path=args.quantized_model_path,
+        paro_path=args.quantized_model_path,
+        dflash_path=args.draft_model_path,
         model_cls=Alpamayo,
-        mode="streaming",
         device=args.device,
     )
-    fuse_expert_projections(model)
-    setup_dflash_for_model(model, args.draft_model_path)
-    return model
 
 
 if __name__ == "__main__":

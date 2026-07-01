@@ -2,10 +2,10 @@
 
 `DFlashMixin` isolates draft-model speculative decoding: draft model setup, the
 compiled prefill/verify/draft/traj-forward primitives, the speculative decode loop,
-and the `_dflash_generate` phase that the shared `_rollout` driver dispatches to when
-``dflash=True``. This module also defines the small Qwen3-based draft network
-(`DFlashDraftModel`). It works for both the streaming and non-streaming cache
-lifecycles (provided by `StreamingMixin` and `FlashDriveBaseMixin`).
+and the `_dflash_generate` phase that the shared `_rollout` driver always dispatches
+to. This module also defines the small Qwen3-based draft network (`DFlashDraftModel`).
+It runs on the streaming cache lifecycle provided by `StreamingMixin` and
+`FlashDriveBaseMixin`.
 """
 
 import logging
@@ -298,7 +298,6 @@ def load_dflash_draft_model(
     draft_model = (
         DFlashDraftModel.from_pretrained(
             draft_model_name_or_path,
-            trust_remote_code=True,
             dtype=dtype,
             local_files_only=local_files_only,
         )
@@ -492,7 +491,6 @@ class DFlashMixin:
         input_ids: torch.Tensor,
         position_ids: torch.Tensor,
         cache_position: torch.Tensor,
-        mode: str = "streaming",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         def make_fn(b):
             def verify_fn():
@@ -510,7 +508,7 @@ class DFlashMixin:
             return verify_fn
 
         return self._compiled_step(
-            f"dflash_verify_{mode}",
+            "dflash_verify",
             {
                 "input_ids": input_ids,
                 "position_ids": position_ids,
@@ -556,7 +554,6 @@ class DFlashMixin:
         traj_token_id: torch.Tensor,
         position_ids: torch.Tensor,
         cache_position: torch.Tensor,
-        mode: str = "non_streaming",
     ) -> None:
         def make_fn(b):
             def traj_fwd_fn():
@@ -571,7 +568,7 @@ class DFlashMixin:
             return traj_fwd_fn
 
         self._compiled_step(
-            f"dflash_traj_forward_{mode}",
+            "dflash_traj_forward",
             {
                 "ids": traj_token_id,
                 "pos": position_ids,
@@ -593,7 +590,6 @@ class DFlashMixin:
         temperature: float = 0.0,
         stop_token_ids: list[int] | None = None,
         full_position_ids: torch.Tensor | None = None,
-        mode: str = "streaming",
     ) -> tuple[torch.Tensor, int]:
         device = output_ids.device
         bsz = output_ids.shape[0]
@@ -643,7 +639,6 @@ class DFlashMixin:
                 block_output_ids,
                 verify_position_ids,
                 verify_cache_position,
-                mode=mode,
             )
 
             posterior = sample_tokens(verify_logits, temperature, self._dflash_logits_processor)
@@ -732,10 +727,7 @@ class DFlashMixin:
         cache_position: torch.Tensor,
         prefill_position_ids: torch.Tensor,
         prefill_streaming_mask: torch.Tensor | None,
-        rope_deltas: torch.Tensor | None,
         seq_len: int,
-        streaming: bool,
-        mode: str,
         max_new_tokens: int,
         num_samples: int,
         num_traj_samples: int,
@@ -759,7 +751,7 @@ class DFlashMixin:
             streaming_attention_mask=prefill_streaming_mask,
         )
 
-        num_input_tokens = self.prefill_seq_length if streaming else seq_len
+        num_input_tokens = self.prefill_seq_length
         max_length = num_input_tokens + max_new_tokens
         dflash_output_ids = torch.full(
             (batch_size, max_length + block_size),
@@ -767,10 +759,7 @@ class DFlashMixin:
             dtype=torch.long,
             device=device,
         )
-        if streaming:
-            dflash_output_ids[:, :num_input_tokens] = self.tokenizer.pad_token_id
-        else:
-            dflash_output_ids[:, :seq_len] = input_ids
+        dflash_output_ids[:, :num_input_tokens] = self.tokenizer.pad_token_id
 
         first_token_logits = logits.unsqueeze(1)
         first_token = sample_tokens(first_token_logits, 0.0, self._dflash_logits_processor)
@@ -782,23 +771,17 @@ class DFlashMixin:
             num_input_tokens=num_input_tokens,
             cur_seq_len=num_input_tokens,
             target_hidden=target_hidden,
-            rope_deltas=self._cached_rope_deltas if streaming else rope_deltas,
+            rope_deltas=self._cached_rope_deltas,
             max_new_tokens=max_new_tokens,
             temperature=0.0,
             stop_token_ids=[cot_end_token_id],
-            full_position_ids=self._cached_position_ids if streaming else None,
-            mode=mode,
+            full_position_ids=self._cached_position_ids,
         )
 
         traj_token = torch.tensor([[self.traj_start_token_id]], device=device)
         traj_cache_position = torch.tensor([cur_seq_len], device=device, dtype=torch.long)
-        if streaming:
-            traj_position_ids = self._cached_position_ids
-        else:
-            traj_position_ids = torch.tensor(
-                [[[cur_seq_len]]], device=device, dtype=torch.long
-            ).expand(3, 1, 1) + rope_deltas.unsqueeze(-1)
-        self._dflash_traj_forward(traj_token, traj_position_ids, traj_cache_position, mode=mode)
+        traj_position_ids = self._cached_position_ids
+        self._dflash_traj_forward(traj_token, traj_position_ids, traj_cache_position)
 
         generated_tokens = dflash_output_ids[:, num_input_tokens:]
         output_ids = torch.cat([input_ids, generated_tokens, traj_token], dim=-1)
@@ -814,21 +797,15 @@ class DFlashMixin:
         if num_samples > 1:
             self._past_key_values.expand_batch()
 
-        if streaming:
-            action_start_pos = self.prefill_seq_length + (traj_start_pos - seq_len) + 1
-        else:
-            action_start_pos = traj_start_pos + 1
+        action_start_pos = self.prefill_seq_length + (traj_start_pos - seq_len) + 1
         cur_pos = action_start_pos[0].item()
 
-        action_position_ids = self._build_action_position_ids(
-            streaming, rope_deltas, action_start_pos, batch_size, num_samples, device
-        )
+        action_position_ids = self._cached_position_ids
 
         result = self._sample_actions_and_format(
             action_position_ids=action_position_ids,
             action_start_pos=action_start_pos,
             cur_pos=cur_pos,
-            mode=mode,
             batch_size=batch_size,
             num_samples=num_samples,
             num_traj_samples=num_traj_samples,
@@ -838,12 +815,10 @@ class DFlashMixin:
             output_ids=output_ids,
             diffusion_kwargs=diffusion_kwargs,
             return_extra=return_extra,
-            extra_broadcast=True,
             device=device,
         )
 
-        if streaming:
-            self._update_past_key_values()
+        self._update_past_key_values()
 
         return result
 
