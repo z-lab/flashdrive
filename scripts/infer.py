@@ -243,6 +243,13 @@ if __name__ == "__main__":
     )
     parser.add_argument("--num_steps", type=int, default=120)
     parser.add_argument("--warmup_steps", type=int, default=3)
+    parser.add_argument(
+        "--num_traj_samples",
+        type=int,
+        default=None,
+        help="Override the per-version trajectory sample count (for benchmarking). "
+        "Defaults to the version's native count (v1=1, v1.5=6).",
+    )
     parser.add_argument("--clip_id", type=str, default="87147a1b-3eef-4c25-94d2-ec7718a49a7a")
     parser.add_argument("--t0_us", type=int, default=1_700_000)
     parser.add_argument("--time_step_us", type=int, default=100_000)
@@ -253,7 +260,8 @@ if __name__ == "__main__":
     version_cfg = VERSIONS[args.version]
     if args.model_path is None:
         args.model_path = version_cfg["model_path"]
-    args.num_traj_samples = version_cfg["num_traj_samples"]
+    if args.num_traj_samples is None:
+        args.num_traj_samples = version_cfg["num_traj_samples"]
     args.draft_model_path = f"{args.model_path}-DFlash"
     args.quantized_model_path = f"{args.model_path}-PARO"
 
