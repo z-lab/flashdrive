@@ -10,7 +10,7 @@ import time
 import numpy as np
 import torch
 
-from flashdrive import data_utils, load_flashdrive_model
+from flashdrive import load_flashdrive_model
 from flashdrive.streaming import convert_to_streaming_window
 
 # Importing flashdrive applies, as a side effect, the torch 2.9 Conv3D->Linear fix
@@ -86,8 +86,10 @@ def create_inputs(processor, num_windows, clip_id, t0_us, time_step_us, streamin
     converted to the 4-frame streaming form; otherwise every window is a full
     16-frame input.
     """
+    import physical_ai_av
+
     inputs_list = []
-    avdi = data_utils.create_avdi()
+    avdi = physical_ai_av.PhysicalAIAVDatasetInterface()
     if streaming:
         vision_start_token_id = processor.tokenizer.convert_tokens_to_ids("<|vision_start|>")
         vision_end_token_id = processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
