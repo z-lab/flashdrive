@@ -40,22 +40,27 @@ JIT-builds on first use); only `flash-attn` needs the out-of-band step above.
 
 ### 💻 Inference
 
-Two modes: optimized FlashDrive (default) or the stock model (`--baseline`), for
-before/after timing. Use `--version v1` for Alpamayo 1, `--version v1p5` for Alpamayo 1.5.
+Two modes, selected by the checkpoint's org: a **z-lab** checkpoint runs optimized
+FlashDrive, while an upstream **nvidia** checkpoint runs the stock model (for
+before/after timing). The Alpamayo version (1 vs 1.5) is inferred from the name.
 
-Optimized FlashDrive (Alpamayo 1.5):
+Optimized FlashDrive (Alpamayo 1.5, the default checkpoint):
 ```bash
-python scripts/infer.py --version v1p5
+python scripts/infer.py
 ```
 
-Baseline (stock model):
+Baseline / stock model (upstream org):
 ```bash
-python scripts/infer.py --baseline --version v1p5
+python scripts/infer.py --model_path nvidia/Alpamayo-1.5-10B
 ```
 
-The base checkpoint defaults per version (`z-lab/Alpamayo-1.5-10B`,
-`z-lab/Alpamayo-R1-10B`); the W4A8 (`-PARO`) and DFlash (`-DFlash`) variants are
-derived from it. Override the base with `--model_path`.
+Run Alpamayo 1 (R1) by pointing at its checkpoint (z-lab = optimized, nvidia = stock):
+```bash
+python scripts/infer.py --model_path z-lab/Alpamayo-R1-10B
+```
+
+`--model_path` is the base checkpoint (default `z-lab/Alpamayo-1.5-10B`); the W4A8
+(`-PARO`) and DFlash (`-DFlash`) variants are derived from it by suffix.
 
 ### 📊 Performance
 We evaluate FlashDrive on Alpamayo 1.5 running on an RTX PRO 6000. Every stage of the pipeline contributes to the overall speedup; no single optimization would have been sufficient on its own. With FlashDrive, latency drops further to 159ms, a 4.5× speedup, while ADE even improves.
