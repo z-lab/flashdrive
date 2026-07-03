@@ -20,7 +20,7 @@ import physical_ai_av
 import torch
 
 # Importing flashdrive also applies, as a side effect, the torch 2.9 Conv3D->Linear
-# fix (in flashdrive._patches) that the stock baseline path relies on too.
+# fix (in flashdrive._backbone) that the stock baseline path relies on too.
 from flashdrive import load_flashdrive_model, resolve_model_class
 from flashdrive.streaming import convert_to_streaming_window
 

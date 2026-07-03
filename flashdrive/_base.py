@@ -1,12 +1,13 @@
 """Shared FlashDrive scaffold.
 
 `FlashDriveBaseMixin` holds the feature-agnostic machinery for the FlashDrive
-rollout: state init, torch.compile-wrapped primitives (`_encode` / `_action`),
-the StaticCache setup, the shared action-sampling tail, and the public
-`sample_trajectories_streaming` driver. The rollout is always fully optimized;
-the feature-specific behaviour it calls into lives in the sibling feature
-mixins (streaming, dflash, quantization, expert fusion), all composed onto the
-model together with this class by :func:`flashdrive.load_flashdrive_model`.
+rollout: state init, the compiled primitives (`_encode` / `_action`, run through
+:class:`flashdrive._compile.TorchCompileMixin`), the StaticCache setup, the
+shared action-sampling tail, and the public `sample_trajectories_streaming`
+driver. The rollout is always fully optimized; the feature-specific behaviour it
+calls into lives in the sibling feature mixins (streaming, dflash, quantization,
+expert fusion), all composed onto the model together with this class by
+:func:`flashdrive.load_flashdrive_model`.
 """
 
 import logging
@@ -21,7 +22,7 @@ from alpamayo1_5.models.token_utils import (
     to_special_token,
 )
 
-from flashdrive._patches import StaticCache, patch_for_torch_compile
+from flashdrive._backbone import StaticCache, patch_backbone
 from flashdrive.diffusion import apply_diffusion_cache_patch
 
 logger = logging.getLogger(__name__)
@@ -46,23 +47,21 @@ class FlashDriveBaseMixin:
         self.num_views = num_views
         self.num_frames_per_view = num_frames_per_view
 
+        self.traj_start_token_id = self.tokenizer.convert_tokens_to_ids(
+            to_special_token("traj_future_start")
+        )
+        self.vision_start_token_id = self.tokenizer.convert_tokens_to_ids("<|vision_start|>")
+        self.vision_end_token_id = self.tokenizer.convert_tokens_to_ids("<|vision_end|>")
+
         # The streaming rollout requires the patched Qwen3-VL forwards (streaming
         # RoPE, streaming_attention_mask), so patching is part of initialization.
-        patch_for_torch_compile(self)
+        patch_backbone(self)
         # Add euler_with_cache support to the diffusion (for action caching).
         apply_diffusion_cache_patch(type(self.diffusion))
         if traits.force_sdpa:  # see _BackboneTraits.force_sdpa for the why
             self.vlm.model.language_model.config._attn_implementation = "sdpa"
 
     # =========================== Properties ===========================
-
-    @property
-    def traj_start_token_id(self) -> int:
-        if not hasattr(self, "_traj_start_token_id"):
-            self._traj_start_token_id = self.tokenizer.convert_tokens_to_ids(
-                to_special_token("traj_future_start")
-            )
-        return self._traj_start_token_id
 
     @property
     def num_action_tokens(self) -> int:
@@ -99,67 +98,7 @@ class FlashDriveBaseMixin:
                 max_batch_size=max_batch_size,
             )
 
-    # =========================== Compiled Functions ===========================
-
-    def _dispatch_compiled(self, fn, compiled_attr: str):
-        """Run ``fn`` directly, or via a cached ``torch.compile`` + cudagraph step.
-
-        Shared tail for every compiled primitive: when compilation is disabled
-        (``_torch_compile is None``) it calls ``fn`` eagerly; otherwise it lazily
-        compiles ``fn`` (after a warmup call), caches it under ``compiled_attr``,
-        and dispatches it inside a fresh cudagraph step.
-        """
-        if self._torch_compile is None:
-            return fn()
-        if not hasattr(self, compiled_attr):
-            fn()  # Warmup
-            setattr(
-                self, compiled_attr, torch.compile(fn, mode=self._torch_compile, fullgraph=True)
-            )
-        torch.compiler.cudagraph_mark_step_begin()
-        return getattr(self, compiled_attr)()
-
-    def _compiled_step(self, key: str, tensors: dict[str, Any], make_fn):
-        """Generic driver for the buffer-backed compiled primitives.
-
-        On first call (per ``key``) it allocates persistent input buffers shaped
-        like ``tensors``, builds the closure once via ``make_fn(buffers)``, and
-        caches both. Every call then copies the current inputs into those buffers
-        and dispatches through :meth:`_dispatch_compiled`. Keying by ``key``
-        gives one cudagraph per input shape.
-
-        ``tensors`` values may be a Tensor, a list/tuple of Tensors (e.g. deepstack
-        embeds), or ``None`` (an absent optional input); ``buffers`` mirrors that
-        structure so the closure can index it by name.
-        """
-        fn_attr = f"_cstep_fn_{key}"
-        buf_attr = f"_cstep_buf_{key}"
-        compiled_attr = f"_cstep_compiled_{key}"
-
-        if not hasattr(self, fn_attr):
-            buffers: dict[str, Any] = {}
-            for name, t in tensors.items():
-                if t is None:
-                    buffers[name] = None
-                elif isinstance(t, (list, tuple)):
-                    buffers[name] = [torch.empty_like(e) for e in t]
-                else:
-                    buffers[name] = torch.empty_like(t)
-            setattr(self, buf_attr, buffers)
-            setattr(self, fn_attr, make_fn(buffers))
-
-        buffers = getattr(self, buf_attr)
-        for name, t in tensors.items():
-            if t is None:
-                continue
-            buf = buffers[name]
-            if isinstance(buf, list):
-                for b, e in zip(buf, t):
-                    b.copy_(e)
-            else:
-                buf.copy_(t)
-
-        return self._dispatch_compiled(getattr(self, fn_attr), compiled_attr)
+    # =========================== Compiled primitives ===========================
 
     def _embed_tokens_with_images(
         self, input_ids: torch.Tensor, image_embeds: torch.Tensor
@@ -333,7 +272,6 @@ class FlashDriveBaseMixin:
         num_traj_samples: int = 6,
         num_traj_sets: int = 1,
         diffusion_kwargs: dict[str, Any] | None = None,
-        torch_compile: str = "max-autotune",
         return_extra: bool = False,
     ):
         """Run the fully-optimized FlashDrive rollout on one window.
@@ -344,8 +282,6 @@ class FlashDriveBaseMixin:
         stream only prefills the KV cache and returns ``(None, None)`` (plus ``None``
         extra when ``return_extra``).
         """
-        self._torch_compile = torch_compile
-
         tokenized = data["tokenized_data"]
         input_ids = tokenized["input_ids"]
         pixel_values = tokenized["pixel_values"]
@@ -385,8 +321,7 @@ class FlashDriveBaseMixin:
             return (None, None, None) if return_extra else (None, None)
 
         # ---- streaming prefill inputs (drop everything before the first frame) ----
-        vision_start_token_id = self.tokenizer.encode("<|vision_start|>")[0]
-        first_vision_start = torch.where(input_ids == vision_start_token_id)[1][0].item()
+        first_vision_start = torch.where(input_ids == self.vision_start_token_id)[1][0].item()
         input_ids = input_ids[:, first_vision_start:]
         cache_position = self._create_cache_position().to(device)
         seq_len = input_ids.shape[1]

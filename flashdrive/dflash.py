@@ -1,7 +1,7 @@
 """DFlash speculative-decoding patch for FlashDrive.
 
 `DFlashMixin` isolates draft-model speculative decoding: draft model setup, the
-compiled prefill/verify/draft/traj-forward primitives, the speculative decode loop,
+compiled prefill/text-forward/draft primitives, the speculative decode loop,
 and the `_dflash_generate` phase that `sample_trajectories_streaming`
 dispatches to. This module also defines the small Qwen3-based draft network
 (`DFlashDraftModel`). It runs on the streaming cache lifecycle provided by
@@ -9,18 +9,14 @@ dispatches to. This module also defines the small Qwen3-based draft network
 """
 
 import logging
-from collections.abc import Callable
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 import torch
 from alpamayo1_5.models.token_utils import to_special_token
 from torch import nn
-from transformers.cache_utils import Cache
 from transformers.models.qwen3.modeling_qwen3 import (
     ALL_ATTENTION_FUNCTIONS,
-    FlashAttentionKwargs,
-    GradientCheckpointingLayer,
     Qwen3Config,
     Qwen3MLP,
     Qwen3PreTrainedModel,
@@ -29,7 +25,6 @@ from transformers.models.qwen3.modeling_qwen3 import (
     eager_attention_forward,
     rotate_half,
 )
-from typing_extensions import Unpack
 
 logger = logging.getLogger(__name__)
 
@@ -47,11 +42,12 @@ def sample_tokens(
     temperature: float,
     top_p: float = 1.0,
 ) -> torch.Tensor:
-    """Decode tokens with the trajectory-token span masked to -inf.
+    """Decode tokens with the trajectory-token span masked to -inf (in place).
 
     Greedy at ``temperature=0``; otherwise nucleus sampling from the
     temperature-scaled distribution, matching the stock baseline's decoding
-    (temperature scale, then top-p filter, then sample).
+    (temperature scale, then top-p filter, then sample). ``logits`` is mutated
+    by the masking; callers pass freshly-computed graph outputs.
     """
     offset, size = traj_mask.traj_token_offset, traj_mask.traj_vocab_size
     logits[:, :, offset : offset + size] = float("-inf")
@@ -80,7 +76,12 @@ def apply_rotary_pos_emb(q, k, cos, sin):
 
 
 class Qwen3DFlashAttention(nn.Module):
-    """Draft-model attention: the noise block attends to itself + the target context."""
+    """Draft-model attention: the noise block attends to itself + the target context.
+
+    Vendored from HF's Qwen3 attention with the draft-specific k/v layout (context
+    keys prepended to the noise block) and the training / KV-cache plumbing removed
+    — the draft is stateless and inference-only.
+    """
 
     def __init__(self, config: Qwen3Config, layer_idx: int):
         super().__init__()
@@ -91,7 +92,6 @@ class Qwen3DFlashAttention(nn.Module):
         )
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
         self.scaling = self.head_dim**-0.5
-        self.attention_dropout = config.attention_dropout
         self.is_causal = False
         self.q_proj = nn.Linear(
             config.hidden_size,
@@ -124,11 +124,9 @@ class Qwen3DFlashAttention(nn.Module):
         hidden_states: torch.Tensor,
         target_hidden: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        attention_mask: Optional[torch.Tensor],
-        past_key_values: Optional[Cache] = None,
-        cache_position: Optional[torch.LongTensor] = None,
-        **kwargs: Unpack[FlashAttentionKwargs],
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        attention_mask: torch.Tensor | None,
+        **kwargs,
+    ) -> torch.Tensor:
         bsz, q_len = hidden_states.shape[:-1]
         ctx_len = target_hidden.shape[1]
         q = self.q_proj(hidden_states)
@@ -144,29 +142,24 @@ class Qwen3DFlashAttention(nn.Module):
         v = v.transpose(1, 2)
         cos, sin = position_embeddings
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
-        if past_key_values is not None:
-            cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
-            k, v = past_key_values.update(k, v, self.layer_idx, cache_kwargs)
-        attn_fn: Callable = eager_attention_forward
+        attn_fn = eager_attention_forward
         if self.config._attn_implementation != "eager":
             attn_fn = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
-        attn_output, attn_weights = attn_fn(
+        attn_output, _ = attn_fn(
             self,
             q,
             k,
             v,
             attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
+            dropout=0.0,
             scaling=self.scaling,
             sliding_window=self.sliding_window,
             **kwargs,
         )
-        attn_output = attn_output.reshape(bsz, q_len, -1)
-        attn_output = self.o_proj(attn_output)
-        return attn_output, attn_weights
+        return self.o_proj(attn_output.reshape(bsz, q_len, -1))
 
 
-class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
+class Qwen3DFlashDecoderLayer(nn.Module):
     def __init__(self, config: Qwen3Config, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -177,37 +170,24 @@ class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
 
     def forward(
         self,
-        target_hidden: Optional[torch.Tensor] = None,
-        hidden_states: Optional[torch.Tensor] = None,
-        attention_mask: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        past_key_value: Optional[Cache] = None,
-        output_attentions: Optional[bool] = False,
-        use_cache: Optional[bool] = False,
-        cache_position: Optional[torch.LongTensor] = None,
-        position_embeddings: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
-        **kwargs: Unpack[FlashAttentionKwargs],
+        hidden_states: torch.Tensor,
+        target_hidden: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        **kwargs,
     ) -> torch.Tensor:
         residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(
-            hidden_states=hidden_states,
+            hidden_states=self.input_layernorm(hidden_states),
             target_hidden=target_hidden,
             attention_mask=attention_mask,
-            position_ids=position_ids,
-            past_key_values=past_key_value,
-            output_attentions=output_attentions,
-            use_cache=use_cache,
-            cache_position=cache_position,
             position_embeddings=position_embeddings,
             **kwargs,
-        )[0]
+        )
         hidden_states = residual + hidden_states
         residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        hidden_states = residual + hidden_states
-        return hidden_states
+        hidden_states = self.mlp(self.post_attention_layernorm(hidden_states))
+        return residual + hidden_states
 
 
 class DFlashDraftModel(Qwen3PreTrainedModel):
@@ -237,11 +217,9 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
     def forward(
         self,
         position_ids: torch.LongTensor,
-        attention_mask: Optional[torch.Tensor] = None,
-        noise_embedding: Optional[torch.Tensor] = None,
-        target_hidden: Optional[torch.Tensor] = None,
-        past_key_values: Optional[Cache] = None,
-        use_cache: bool = False,
+        noise_embedding: torch.Tensor,
+        target_hidden: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
         hidden_states = noise_embedding
@@ -252,9 +230,6 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
                 hidden_states=hidden_states,
                 target_hidden=target_hidden,
                 attention_mask=attention_mask,
-                position_ids=position_ids,
-                past_key_value=past_key_values,
-                use_cache=use_cache,
                 position_embeddings=position_embeddings,
                 **kwargs,
             )
@@ -375,14 +350,21 @@ class DFlashMixin:
             make_fn,
         )
 
-    def _dflash_verify(
+    def _dflash_text_forward(
         self,
+        key: str,
         input_ids: torch.Tensor,
         position_ids: torch.Tensor,
         cache_position: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Target text-model step over ``input_ids``: (logits, draft context).
+
+        One compiled shape per ``key``: the block-sized verify step and the 1-token
+        trajectory-start step both run through here.
+        """
+
         def make_fn(b):
-            def verify_fn():
+            def text_forward_fn():
                 output = self.vlm.model.language_model(
                     input_ids=b["input_ids"],
                     position_ids=b["position_ids"],
@@ -394,10 +376,10 @@ class DFlashMixin:
                 context = torch.cat(output.hidden_states, dim=-1)
                 return logits, context
 
-            return verify_fn
+            return text_forward_fn
 
         return self._compiled_step(
-            "dflash_verify",
+            key,
             {
                 "input_ids": input_ids,
                 "position_ids": position_ids,
@@ -419,8 +401,6 @@ class DFlashMixin:
                     target_hidden=b["target_context"],
                     noise_embedding=noise,
                     position_ids=b["position_ids"],
-                    past_key_values=None,
-                    use_cache=False,
                     is_causal=False,
                 )
                 return self.vlm.lm_head(hidden[:, 1:, :])
@@ -433,34 +413,6 @@ class DFlashMixin:
                 "block_ids": block_output_ids,
                 "target_context": target_context,
                 "position_ids": position_ids,
-            },
-            make_fn,
-        )
-
-    def _dflash_traj_forward(
-        self,
-        traj_token_id: torch.Tensor,
-        position_ids: torch.Tensor,
-        cache_position: torch.Tensor,
-    ) -> None:
-        def make_fn(b):
-            def traj_fwd_fn():
-                self.vlm.model.language_model(
-                    input_ids=b["input_ids"],
-                    position_ids=b["position_ids"],
-                    past_key_values=self._past_key_values,
-                    cache_position=b["cache_position"],
-                    use_cache=True,
-                )
-
-            return traj_fwd_fn
-
-        self._compiled_step(
-            "dflash_traj_forward",
-            {
-                "input_ids": traj_token_id,
-                "position_ids": position_ids,
-                "cache_position": cache_position,
             },
             make_fn,
         )
@@ -514,7 +466,8 @@ class DFlashMixin:
             verify_cache_position = torch.arange(
                 current_seq_len, current_seq_len + block_size, device=device
             )
-            verify_logits, verify_context = self._dflash_verify(
+            verify_logits, verify_context = self._dflash_text_forward(
+                "dflash_verify",
                 block_output_ids,
                 position_ids,
                 verify_cache_position,
@@ -613,7 +566,6 @@ class DFlashMixin:
         """
         device = input_ids.device
         batch_size = input_ids.shape[0]
-        block_size = self._dflash_block_size
 
         logits, target_hidden = self._dflash_prefill(
             inputs_embeds=inputs_embeds,
@@ -627,7 +579,7 @@ class DFlashMixin:
         num_input_tokens = self.prefill_seq_length
         max_length = num_input_tokens + max_new_tokens
         dflash_output_ids = torch.full(
-            (batch_size, max_length + block_size),
+            (batch_size, max_length + self._dflash_block_size),
             self._dflash_mask_token_id,
             dtype=torch.long,
             device=device,
@@ -651,10 +603,12 @@ class DFlashMixin:
         )
 
         # Feed the trajectory-start token through the target so its KV is cached
-        # before the action expert runs.
+        # before the action expert runs (logits/context are irrelevant here).
         traj_start_token = torch.tensor([[self.traj_start_token_id]], device=device)
         traj_cache_position = torch.tensor([current_seq_len], device=device, dtype=torch.long)
-        self._dflash_traj_forward(traj_start_token, self._cached_position_ids, traj_cache_position)
+        self._dflash_text_forward(
+            "dflash_traj_forward", traj_start_token, self._cached_position_ids, traj_cache_position
+        )
 
         generated_tokens = dflash_output_ids[:, num_input_tokens:]
         return torch.cat([input_ids, generated_tokens, traj_start_token], dim=-1)

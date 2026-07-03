@@ -54,11 +54,10 @@ class MarlinW4A8Linear(nn.Module):
         3. forward(x)  — dynamically quantises x to INT8, runs Marlin GEMM
     """
 
-    def __init__(self, in_features: int, out_features: int, group_size: int = 128):
+    def __init__(self, in_features: int, out_features: int):
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
-        self.group_size = group_size
 
         from vllm.scalar_type import scalar_types
 
@@ -125,12 +124,12 @@ class MarlinW4A8Linear(nn.Module):
 class RotateLinearInt4(nn.Module):
     """Rotation followed by the Marlin W4A8 linear; buffers filled from the checkpoint."""
 
-    def __init__(self, in_feat: int, out_feat: int):
+    def __init__(self, in_features: int, out_features: int):
         super().__init__()
-        self.in_features = in_feat
-        self.out_features = out_feat
-        self.rotation = Rotation(in_feat)
-        self.qlinear = MarlinW4A8Linear(in_feat, out_feat)
+        self.in_features = in_features
+        self.out_features = out_features
+        self.rotation = Rotation(in_features)
+        self.qlinear = MarlinW4A8Linear(in_features, out_features)
 
     @torch.no_grad()
     def forward(self, x):
@@ -140,6 +139,8 @@ class RotateLinearInt4(nn.Module):
 
 
 class BF16RotateLinearWrapper(nn.Module):
+    """Runs the fp16 rotation + Marlin path inside a bf16 model (autocast-exempt)."""
+
     def __init__(self, rotate_linear: nn.Module):
         super().__init__()
         self.rotate_linear = rotate_linear

@@ -1,9 +1,9 @@
-"""torch.compile-oriented patches for the Qwen3-VL backbone.
+"""FlashDrive replacements for the Qwen3-VL backbone runtime.
 
-Drop-in replacements for the vision/text modules applied by
-``patch_for_torch_compile``, the ``StaticCache`` shared by every FlashDrive rollout,
-and ``ExpertFusionMixin``, whose ``setup_expert_fusion`` fuses the action expert's q/k/v and gate/up
-projections. A torch 2.9 Conv3D -> Linear patch-embed fix is applied globally at
+Drop-in patched vision/text modules applied by ``patch_backbone`` (streaming
+RoPE + attention mask, fuse-aware projections, DFlash hidden-state capture,
+fullgraph-compilable), and the ``StaticCache`` shared by every FlashDrive
+rollout. A torch 2.9 Conv3D -> Linear patch-embed fix is applied globally at
 import time (see the bottom of the module).
 """
 
@@ -29,22 +29,19 @@ class StaticLayer(cache_utils.CacheLayerMixin):
         self._max_batch_size = max_batch_size
 
     def lazy_initialization(self, key_states, value_states):
-        self.dtype, self.device = key_states.dtype, key_states.device
         # Use pre-configured max_batch_size (allows pre-allocating for multi-sample decode)
         self.max_batch_size = max(self._max_batch_size, key_states.shape[0])
-        self.num_heads = key_states.shape[1]
-        self.v_head_dim = value_states.shape[-1]
-        self.k_head_dim = key_states.shape[-1]
+        num_heads = key_states.shape[1]
 
         self.keys = torch.zeros(
-            (self.max_batch_size, self.num_heads, self.max_cache_len, self.k_head_dim),
-            dtype=self.dtype,
-            device=self.device,
+            (self.max_batch_size, num_heads, self.max_cache_len, key_states.shape[-1]),
+            dtype=key_states.dtype,
+            device=key_states.device,
         )
         self.values = torch.zeros(
-            (self.max_batch_size, self.num_heads, self.max_cache_len, self.v_head_dim),
-            dtype=self.dtype,
-            device=self.device,
+            (self.max_batch_size, num_heads, self.max_cache_len, value_states.shape[-1]),
+            dtype=value_states.dtype,
+            device=value_states.device,
         )
         # Note: `mark_static_address` is used to tag the cache as a fixed data pointer, preventing compiled graph
         # breaks when updating the cache. However, it is not supported when tracing the graph, so we skip it in this case.
@@ -83,14 +80,12 @@ class StaticLayer(cache_utils.CacheLayerMixin):
         return self.keys[:batch], self.values[:batch]
 
     def get_mask_sizes(self, cache_position: torch.Tensor) -> tuple[int, int]:
-        """Return the length and offset of the cache, used to generate the attention mask"""
-        kv_offset = 0
-        kv_length = self.max_cache_len
-        return kv_length, kv_offset
+        """Return the (kv_length, kv_offset) used to build the attention mask."""
+        return self.max_cache_len, 0
 
     def get_seq_length(self) -> int:
         """Returns the sequence length of the cached states."""
-        return (self.keys[0, 0].any(dim=-1)).sum() if self.is_initialized else 0
+        return int(self.keys[0, 0].any(dim=-1).sum()) if self.is_initialized else 0
 
     def get_max_cache_shape(self) -> int:
         """Return the maximum cache shape of the cache"""
@@ -111,28 +106,6 @@ class StaticCache(cache_utils.Cache):
         """Copy batch 0's KV to all batch slots. Call before multi-sample decode."""
         for layer in self.layers:
             layer.expand_batch()
-
-
-class FusedLinear(nn.Module):
-    """One matmul for several same-input linear projections (e.g. q/k/v or gate/up).
-
-    Built directly from the projections it replaces: their weights are concatenated
-    row-wise so ``[y1; y2; ...] = x @ [W1; W2; ...]^T``, and the forward splits the
-    output back per projection.
-    """
-
-    def __init__(self, *linears: nn.Linear):
-        super().__init__()
-        self.output_sizes = [linear.out_features for linear in linears]
-        with torch.no_grad():
-            self.weight = nn.Parameter(torch.cat([linear.weight for linear in linears], dim=0))
-            if linears[0].bias is not None:
-                self.bias = nn.Parameter(torch.cat([linear.bias for linear in linears], dim=0))
-            else:
-                self.register_parameter("bias", None)
-
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return torch.split(F.linear(x, self.weight, self.bias), self.output_sizes, dim=-1)
 
 
 class Qwen3VLVisionPatchEmbed(qwen3vl.Qwen3VLVisionPatchEmbed):
@@ -401,43 +374,20 @@ _PATCHED_CLASSES = {
 }
 
 
-def patch_for_torch_compile(model: nn.Module) -> None:
-    """Swap the Qwen3-VL modules for their torch.compile-friendly replacements.
+def patch_backbone(model: nn.Module) -> None:
+    """Swap the Qwen3-VL modules for their FlashDrive replacements.
 
-    Every patched class is a drop-in subclass of the module it replaces (same
-    parameters and buffers, overridden behaviour only), so patching is a pure
-    in-place ``__class__`` reassignment: no weight copies, no device moves, and
-    idempotent by construction.
+    The patched forwards carry the streaming attention-mask / RoPE path, the
+    fuse-aware projections, and the DFlash hidden-state capture, and are
+    fullgraph-compilable. Every patched class is a drop-in subclass of the module
+    it replaces (same parameters and buffers, overridden behaviour only), so
+    patching is a pure in-place ``__class__`` reassignment: no weight copies, no
+    device moves, and idempotent by construction.
     """
     for module in model.modules():
         patched = _PATCHED_CLASSES.get(type(module).__name__)
         if patched is not None and type(module) is not patched:
             module.__class__ = patched
-
-
-class ExpertFusionMixin:
-    """FlashDrive expert-fusion behaviour (fused q/k/v and gate/up projections)."""
-
-    def setup_expert_fusion(self) -> None:
-        """Fuse the action expert's q/k/v and gate/up projections for fewer GEMM launches.
-
-        In-place: each fused ``FusedLinear`` is built from the projections it replaces,
-        which are then deleted and the module's fuse flag flipped. Idempotent.
-        """
-        patch_for_torch_compile(self)  # ensure the fuse-aware forwards are in place
-
-        for layer in self.expert.layers:
-            attn = layer.self_attn
-            if not attn.fuse_qkv:
-                attn.qkv_proj = FusedLinear(attn.q_proj, attn.k_proj, attn.v_proj)
-                del attn.q_proj, attn.k_proj, attn.v_proj
-                attn.fuse_qkv = True
-
-            mlp = layer.mlp
-            if not mlp.fuse_gate_up:
-                mlp.gate_up_proj = FusedLinear(mlp.gate_proj, mlp.up_proj)
-                del mlp.gate_proj, mlp.up_proj
-                mlp.fuse_gate_up = True
 
 
 # Apply at import time: replace Conv3d-based patch_embed with Linear version globally.

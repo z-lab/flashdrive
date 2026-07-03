@@ -6,7 +6,19 @@ block attention mask matching that cached layout, and `convert_to_streaming_wind
 converts a full 16-frame window to the 4-frame streaming form used by windows 1+.
 """
 
+from typing import NamedTuple
+
 import torch
+
+
+class _QueryRegion(NamedTuple):
+    """One block of query rows: a view's last frame, or the trailing traj+text."""
+
+    q_start: int
+    q_end: int
+    num_attended_views: int  # views this region attends fully: view_ranges[:n]
+    is_traj_text: bool
+    kv_start: int  # KV start of the region's own (causal) block
 
 
 def create_streaming_attention_mask_sdpa(
@@ -61,49 +73,53 @@ def create_streaming_attention_mask_sdpa(
 
     system_end = view_ranges[0][0]
 
-    # Query regions: each view's last frame, then Traj+Text. Every entry carries the
-    # KV start of its own block (for the causal part) and the views it may attend
-    # (all preceding views; Traj+Text sits after every view, so it attends them all).
+    # Query regions: each view's last frame, then Traj+Text. Every region carries the
+    # KV start of its own block (for the causal part) and how many preceding views it
+    # attends (Traj+Text sits after every view, so it attends them all).
     q_offset = 0
     query_regions = []
     for view_idx in range(num_views):
         last_frame_start, last_frame_end = frame_ranges[view_idx][-1]
         frame_length = last_frame_end - last_frame_start
-        query_regions.append((q_offset, q_offset + frame_length, view_idx, False, last_frame_start))
+        query_regions.append(
+            _QueryRegion(q_offset, q_offset + frame_length, view_idx, False, last_frame_start)
+        )
         q_offset += frame_length
 
     traj_start_kv, traj_end_kv = traj_text_range
     traj_length = traj_end_kv - traj_start_kv
-    query_regions.append((q_offset, q_offset + traj_length, num_views, True, traj_start_kv))
+    query_regions.append(
+        _QueryRegion(q_offset, q_offset + traj_length, num_views, True, traj_start_kv)
+    )
 
     query_length = q_offset + traj_length
     min_val = torch.finfo(dtype).min
     attention_mask = torch.full((1, 1, query_length, kv_length), min_val, dtype=dtype, device=device)
 
-    for q_start, q_end, view_idx, is_traj_text, region_kv_start in query_regions:
-        region_length = q_end - q_start
-        attention_mask[:, :, q_start:q_end, :system_end] = 0
+    for region in query_regions:
+        rows = attention_mask[:, :, region.q_start : region.q_end, :]
+        rows[:, :, :, :system_end] = 0
 
-        for view_start, view_end in view_ranges[:view_idx]:
-            attention_mask[:, :, q_start:q_end, view_start:view_end] = 0
-        if not is_traj_text:
+        for view_start, view_end in view_ranges[: region.num_attended_views]:
+            rows[:, :, :, view_start:view_end] = 0
+        if not region.is_traj_text:
+            view_idx = region.num_attended_views  # a view region's own index
             if extended_vision_ranges:
                 own_start = view_ranges[view_idx][0]
-                attention_mask[:, :, q_start:q_end, own_start:region_kv_start] = 0
+                rows[:, :, :, own_start : region.kv_start] = 0
             else:
                 for frame_start, frame_end in frame_ranges[view_idx][:-1]:
-                    attention_mask[:, :, q_start:q_end, frame_start:frame_end] = 0
+                    rows[:, :, :, frame_start:frame_end] = 0
 
         # Causal within the query region's own F3 (or Traj+Text) block.
+        region_length = region.q_end - region.q_start
         q_indices = torch.arange(region_length, device=device).unsqueeze(1)
         kv_indices = torch.arange(region_length, device=device).unsqueeze(0)
         causal_mask = kv_indices <= q_indices
-        attention_mask[:, :, q_start:q_end, region_kv_start : region_kv_start + region_length] = (
-            torch.where(
-                causal_mask.unsqueeze(0).unsqueeze(0),
-                torch.tensor(0.0, dtype=dtype, device=device),
-                torch.tensor(min_val, dtype=dtype, device=device),
-            )
+        rows[:, :, :, region.kv_start : region.kv_start + region_length] = torch.where(
+            causal_mask.unsqueeze(0).unsqueeze(0),
+            torch.tensor(0.0, dtype=dtype, device=device),
+            torch.tensor(min_val, dtype=dtype, device=device),
         )
 
     if valid_length < kv_length:
@@ -175,8 +191,8 @@ class StreamingMixin:
         """
         frame_ranges = [[] for _ in range(self.num_views)]
 
-        vision_starts = torch.where(input_ids == self.tokenizer.encode("<|vision_start|>")[0])[1]
-        vision_ends = torch.where(input_ids == self.tokenizer.encode("<|vision_end|>")[0])[1]
+        vision_starts = torch.where(input_ids == self.vision_start_token_id)[1]
+        vision_ends = torch.where(input_ids == self.vision_end_token_id)[1]
 
         for frame_idx, (vision_start, vision_end) in enumerate(zip(vision_starts, vision_ends)):
             view_idx = frame_idx // self.num_frames_per_view
