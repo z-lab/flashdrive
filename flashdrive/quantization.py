@@ -13,7 +13,6 @@ saving) is not part of inference and has been removed.
 
 from __future__ import annotations
 
-import functools
 import logging
 from pathlib import Path
 
@@ -24,35 +23,20 @@ import torch.nn as nn
 logger = logging.getLogger(__name__)
 
 
-@functools.cache
-def _marlin_linear_fn():
-    """Lazily import vLLM's Marlin AWQ kernel (cached after the first call).
-
-    Kept out of module import so ``import flashdrive`` doesn't require vLLM.
-    """
-    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-        apply_awq_marlin_linear,
-    )
-
-    return apply_awq_marlin_linear
-
-
 class Rotation(nn.Module):
     """Scaled pairwise rotation applied to activations before the quantized linear.
 
+    The paroquant kernel supports exactly 8 rotation layers over 128-channel groups.
     Buffers start at identity-ish defaults and are filled from the checkpoint.
     """
 
-    def __init__(self, dim: int, krot: int = 8, group_size: int = 128):
+    def __init__(self, dim: int):
         super().__init__()
-        if krot != 8 or group_size != 128:
-            raise NotImplementedError
-        assert dim % group_size == 0
-        num_groups = dim // group_size
+        assert dim % 128 == 0
 
-        theta = torch.zeros(krot, dim // 2, dtype=torch.float16)
-        pairs = torch.randperm(group_size, dtype=torch.int).repeat(num_groups)
-        pairs = pairs.unsqueeze(0).expand(krot, -1)
+        theta = torch.zeros(8, dim // 2, dtype=torch.float16)
+        pairs = torch.randperm(128, dtype=torch.int).repeat(dim // 128)
+        pairs = pairs.unsqueeze(0).expand(8, -1)
         channel_scales = torch.ones(1, dim, dtype=torch.float16)
 
         self.register_buffer("theta", theta.contiguous())
@@ -118,7 +102,13 @@ class MarlinW4A8Linear(nn.Module):
 
     @torch.no_grad()
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return _marlin_linear_fn()(
+        # Lazy (like the vllm import in __init__): resolves from sys.modules per
+        # call in eager mode, and is baked into the graph under torch.compile.
+        from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+            apply_awq_marlin_linear,
+        )
+
+        return apply_awq_marlin_linear(
             input=x,
             weight=self.qweight,
             weight_scale=self.scales,
