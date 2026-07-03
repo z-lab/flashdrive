@@ -3,11 +3,12 @@
 The checkpoint org selects the mode: z-lab checkpoints run the optimized FlashDrive
 stack (streaming + DFlash + W4A8 + expert fusion + action caching + compile), while
 upstream (nvidia) checkpoints run the stock model, for before/after timing. The
-Alpamayo version (1 vs 1.5) is inferred from the checkpoint name.
+Alpamayo release (1 vs 1.5) is resolved from the checkpoint's config.
 """
 
 import argparse
 import importlib
+import inspect
 import logging
 import time
 from collections.abc import Callable
@@ -32,22 +33,6 @@ logger = logging.getLogger(__name__)
 # Enable TF32 matmul for better perf on Ampere+ GPUs.
 torch.set_float32_matmul_precision("high")
 
-# Release registry: one entry per supported Alpamayo release, matched against the
-# checkpoint name via ``match``. The DFlash (draft) and PARO (W4A8) variants are
-# derived from the base checkpoint by suffix (-DFlash / -PARO).
-RELEASES = [
-    {
-        "match": "r1",
-        "package": "alpamayo_r1",
-        "camera_conditioned": False,
-    },
-    {
-        "match": "1.5",
-        "package": "alpamayo1_5",
-        "camera_conditioned": True,
-    },
-]
-
 # Fixed optimized-path diffusion config.
 MAX_NEW_TOKENS = 128
 DIFFUSION_STEPS = 8
@@ -67,28 +52,20 @@ def _is_optimized(model_path: str) -> bool:
     return model_path.split("/", 1)[0].lower() == "z-lab"
 
 
-def _match_release(model_path: str) -> dict:
-    """Find the unique release entry whose ``match`` tag appears in the name."""
-    name = model_path.lower()
-    matches = [cfg for cfg in RELEASES if cfg["match"] in name]
-    if len(matches) != 1:
-        expected = ", ".join(f"{cfg['match']!r} ({cfg['package']})" for cfg in RELEASES)
-        raise ValueError(
-            f"Cannot infer the Alpamayo release from {model_path!r}; "
-            f"the name must contain exactly one of: {expected}."
-        )
-    return matches[0]
-
-
 def load_release(model_path: str) -> Release:
-    """Import the Alpamayo package matching ``model_path`` and return its handles."""
-    cfg = _match_release(model_path)
-    pkg = cfg["package"]
-    helper = importlib.import_module(f"{pkg}.helper")
+    """Import the checkpoint's Alpamayo package and return its handles.
+
+    The package is derived from the model class that :func:`resolve_model_class`
+    reads out of the checkpoint's config -- no name conventions involved.
+    """
+    package = resolve_model_class(model_path).__module__.split(".")[0]
+    helper = importlib.import_module(f"{package}.helper")
     load_dataset = importlib.import_module(
-        f"{pkg}.load_physical_aiavdataset"
+        f"{package}.load_physical_aiavdataset"
     ).load_physical_aiavdataset
-    return Release(helper, load_dataset, cfg["camera_conditioned"])
+    # Alpamayo 1.5 conditions its prompt on camera indices; detect from the helper.
+    camera_conditioned = "camera_indices" in inspect.signature(helper.create_message).parameters
+    return Release(helper, load_dataset, camera_conditioned)
 
 
 def create_inputs(release: Release, args, processor) -> list[dict]:
@@ -221,8 +198,8 @@ def main() -> None:
         "--model_path",
         default="z-lab/Alpamayo-1.5-10B",
         help="Base checkpoint. A z-lab checkpoint runs optimized FlashDrive; an upstream "
-        "(nvidia) checkpoint runs the stock model. The release is inferred from the name "
-        "('R1' -> Alpamayo 1, '1.5' -> Alpamayo 1.5); -PARO/-DFlash are derived from it.",
+        "(nvidia) checkpoint runs the stock model. The Alpamayo release is resolved from "
+        "the checkpoint's config; -PARO/-DFlash are derived from the base by suffix.",
     )
     parser.add_argument("--num_steps", type=int, default=120, help="Total windows to run.")
     parser.add_argument(

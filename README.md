@@ -42,7 +42,7 @@ JIT-builds on first use); only `flash-attn` needs the out-of-band step above.
 
 Two modes, selected by the checkpoint's org: a **z-lab** checkpoint runs optimized
 FlashDrive, while an upstream **nvidia** checkpoint runs the stock model (for
-before/after timing). The Alpamayo version (1 vs 1.5) is inferred from the name.
+before/after timing). The Alpamayo release (1 vs 1.5) is resolved from the checkpoint's config.
 
 Optimized FlashDrive (Alpamayo 1.5, the default checkpoint):
 ```bash
