@@ -181,29 +181,6 @@ def _iter_linears(module):
         yield from _iter_linears(child)
 
 
-def _wrap_rotate_linears(model):
-    for layer in model.vlm.model.language_model.layers:
-        for name, child in layer.named_children():
-            for sub_name, sub_child in child.named_children():
-                if isinstance(sub_child, RotateLinearInt4):
-                    setattr(child, sub_name, BF16RotateLinearWrapper(sub_child))
-
-
-def replace_linears_with_rotate_linear(
-    model,
-    ignore_suffix: tuple[str, ...] = ("lm_head",),
-):
-    for layer in model.vlm.model.language_model.layers:
-        for parent, child_name, linear in list(_iter_linears(layer)):
-            if child_name in ignore_suffix:
-                continue
-            rotate_linear = RotateLinearInt4(
-                in_feat=linear.in_features,
-                out_feat=linear.out_features,
-            )
-            setattr(parent, child_name, rotate_linear)
-
-
 def build_marlin_modules(model) -> int:
     """Replace the VLM language-model linears with the rotation + Marlin W4A8 path.
 
@@ -212,9 +189,13 @@ def build_marlin_modules(model) -> int:
     afterwards via ``load_marlin_state_dict``. The action expert stays in unquantized
     bf16 by design. Returns the number of quantized linears created.
     """
-    replace_linears_with_rotate_linear(model)
-    _wrap_rotate_linears(model)
-    return sum(isinstance(m, RotateLinearInt4) for m in model.modules())
+    n_quantized = 0
+    for layer in model.vlm.model.language_model.layers:
+        for parent, name, linear in list(_iter_linears(layer)):
+            quantized = RotateLinearInt4(linear.in_features, linear.out_features)
+            setattr(parent, name, BF16RotateLinearWrapper(quantized))
+            n_quantized += 1
+    return n_quantized
 
 
 def load_marlin_state_dict(model, save_path: str) -> None:

@@ -2,11 +2,11 @@
 
 `FlashDriveBaseMixin` holds the feature-agnostic machinery for the FlashDrive
 rollout: state init, torch.compile-wrapped primitives (`_encode` / `_action`),
-the StaticCache setup, the shared action-sampling tail, and the single `_rollout`
-driver that the public `sample_trajectories_from_flashdrive` dispatches to. The
-FlashDrive path is always fully optimized (streaming + DFlash); the streaming- and
-dflash-specific behaviour it calls into lives in :mod:`flashdrive.streaming` and
-:mod:`flashdrive.dflash`, both mixed onto the model together with this class by
+the StaticCache setup, the shared action-sampling tail, and the public
+`sample_trajectories_from_flashdrive` driver. The rollout is always fully
+optimized (streaming + DFlash); the streaming- and dflash-specific behaviour it
+calls into lives in :mod:`flashdrive.streaming` and :mod:`flashdrive.dflash`,
+both mixed onto the model together with this class by
 :func:`flashdrive.apply_flashdrive`.
 """
 
@@ -16,7 +16,11 @@ from typing import Any
 import einops
 import numpy as np
 import torch
-from alpamayo1_5.models.token_utils import extract_text_tokens, to_special_token
+from alpamayo1_5.models.token_utils import (
+    extract_text_tokens,
+    replace_padding_after_eos,
+    to_special_token,
+)
 
 from flashdrive._patches import StaticCache, patch_for_torch_compile
 
@@ -80,8 +84,8 @@ class FlashDriveBaseMixin:
                 layer.keys[:, :, valid_length:, :].zero_()
                 layer.values[:, :, valid_length:, :].zero_()
 
-    def _setup_static_cache(self, max_cache_len: int, max_batch_size: int, reset: bool):
-        """Lazily create the shared StaticCache; optionally reset it each call."""
+    def _setup_static_cache(self, max_cache_len: int, max_batch_size: int):
+        """Lazily create the shared StaticCache (persistent across streaming windows)."""
         if not hasattr(self, "_past_key_values") or self._past_key_values is None:
             self._past_key_values = StaticCache(
                 config=self.vlm.config,
@@ -89,8 +93,6 @@ class FlashDriveBaseMixin:
                 max_batch_size=max_batch_size,
                 offloading=False,
             )
-        if reset:
-            self._past_key_values.reset()
 
     # =========================== Compiled Functions ===========================
 
@@ -315,26 +317,27 @@ class FlashDriveBaseMixin:
             return pred_xyz, pred_rot, extra
         return pred_xyz, pred_rot
 
-    # =========================== Rollout driver ===========================
+    # =========================== Entry point ===========================
 
     @torch.inference_mode()
-    def _rollout(
+    def sample_trajectories_from_flashdrive(
         self,
         data: dict[str, Any],
-        *,
-        torch_compile: str,
-        max_new_tokens: int,
-        num_traj_samples: int,
-        num_traj_sets: int,
-        diffusion_kwargs: dict[str, Any] | None,
-        return_extra: bool,
+        max_new_tokens: int = 128,
+        num_traj_samples: int = 6,
+        num_traj_sets: int = 1,
+        diffusion_kwargs: dict[str, Any] | None = None,
+        torch_compile: str = "max-autotune",
+        return_extra: bool = False,
     ):
-        """The fully-optimized FlashDrive rollout: streaming prefill + DFlash decode."""
+        """The fully-optimized FlashDrive rollout: streaming prefill + DFlash decode +
+        action-expert diffusion. The first call per stream only prefills the KV cache
+        and returns ``(None, None)`` (plus ``None`` extra when ``return_extra``)."""
         self._torch_compile = torch_compile
         if torch_compile and not hasattr(self, "_patched_for_compile"):
-            patch_for_torch_compile(self, mode="streaming")
+            patch_for_torch_compile(self)
             self._patched_for_compile = True
-        self._ensure_dflash_refs()
+        self._ensure_capture_layers()
 
         tokenized = data["tokenized_data"]
         input_ids = tokenized["input_ids"]
@@ -352,29 +355,29 @@ class FlashDriveBaseMixin:
         input_ids = self.fuse_traj_tokens(
             input_ids, {"ego_history_xyz": ego_history_xyz, "ego_history_rot": ego_history_rot}
         )
-        block_size = self._dflash_block_size
 
         # ---- cache sizing + lazy allocation ----
         if self.is_first_prefill:
             self.prefill_seq_length = input_ids.shape[1]
         self.max_cache_len = (
-            self.prefill_seq_length + max_new_tokens + block_size + self.num_action_tokens
+            self.prefill_seq_length
+            + max_new_tokens
+            + self._dflash_block_size
+            + self.num_action_tokens
         )
         self._setup_static_cache(
-            max_cache_len=self.max_cache_len,
-            max_batch_size=num_samples * batch_size,
-            reset=False,
+            max_cache_len=self.max_cache_len, max_batch_size=num_samples * batch_size
         )
 
         # ---- streaming first prefill: cache KV and bail out ----
         if self.is_first_prefill:
             logger.info("Streaming: First prefill - caching KV, position_ids, and attention_mask.")
             self._first_prefill(input_ids, attention_mask, pixel_values, image_grid_thw, device)
-            self._update_past_key_values()
+            self._shift_streaming_kv_cache()
             self.is_first_prefill = False
             return (None, None, None) if return_extra else (None, None)
 
-        # ---- streaming prefill ----
+        # ---- streaming prefill inputs (drop everything before the first frame) ----
         vision_start_token_id = self.tokenizer.encode("<|vision_start|>")[0]
         first_vision_start = torch.where(input_ids == vision_start_token_id)[1][0].item()
         input_ids = input_ids[:, first_vision_start:]
@@ -383,45 +386,44 @@ class FlashDriveBaseMixin:
         image_embeds, deepstack_image_embeds = self._encode(pixel_values, image_grid_thw)
         inputs_embeds, image_mask = self._embed_tokens_with_images(input_ids, image_embeds)
 
-        return self._dflash_generate(
+        # ---- speculative decode (prefill + draft/verify loop) ----
+        output_ids = self._dflash_generate(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
-            image_mask=image_mask,
+            visual_pos_masks=image_mask[..., 0],
             deepstack_image_embeds=deepstack_image_embeds,
             cache_position=cache_position,
-            prefill_position_ids=self._cached_position_ids,
-            prefill_streaming_mask=self._ensure_streaming_attention_mask(cache_position, device),
-            seq_len=seq_len,
             max_new_tokens=max_new_tokens,
+        )
+
+        # ---- shared action-expert tail ----
+        output_ids = replace_padding_after_eos(
+            token_ids=output_ids,
+            eos_token_id=self.traj_start_token_id,
+            pad_token_id=self.tokenizer.pad_token_id,
+        )
+        traj_start_pos = self._find_traj_start_positions(output_ids)
+
+        if num_samples > 1:
+            self._past_key_values.expand_batch()
+
+        action_start_pos = self.prefill_seq_length + (traj_start_pos - seq_len) + 1
+
+        result = self._sample_actions_and_format(
+            action_position_ids=self._cached_position_ids,
+            action_start_pos=action_start_pos,
+            cur_pos=action_start_pos[0].item(),
+            batch_size=batch_size,
             num_samples=num_samples,
             num_traj_samples=num_traj_samples,
             num_traj_sets=num_traj_sets,
-            batch_size=batch_size,
             ego_history_xyz=ego_history_xyz,
             ego_history_rot=ego_history_rot,
+            output_ids=output_ids,
             diffusion_kwargs=diffusion_kwargs,
             return_extra=return_extra,
             device=device,
         )
 
-    # =========================== Entry point ===========================
-
-    def sample_trajectories_from_flashdrive(
-        self,
-        data: dict[str, Any],
-        max_new_tokens: int = 128,
-        num_traj_samples: int = 6,
-        num_traj_sets: int = 1,
-        diffusion_kwargs: dict[str, Any] | None = None,
-        torch_compile: str = "max-autotune",
-        return_extra: bool = False,
-    ):
-        return self._rollout(
-            data,
-            torch_compile=torch_compile,
-            max_new_tokens=max_new_tokens,
-            num_traj_samples=num_traj_samples,
-            num_traj_sets=num_traj_sets,
-            diffusion_kwargs=diffusion_kwargs,
-            return_extra=return_extra,
-        )
+        self._shift_streaming_kv_cache()
+        return result

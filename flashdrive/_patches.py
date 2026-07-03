@@ -18,7 +18,6 @@ from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.masking_utils import create_causal_mask
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.qwen3_vl.modeling_qwen3_vl import (
-    apply_rotary_pos_emb,
     apply_rotary_pos_emb_vision,
     rotate_half,
 )
@@ -387,13 +386,16 @@ def apply_mrope_emb_single(tensor, cos, sin, unsqueeze_dim=1):
 
 
 class Qwen3VLTextAttention(qwen3vl.Qwen3VLTextAttention):
-    """Patched Qwen3VL Text Attention with optional fused QKV projection."""
+    """Patched Qwen3VL text attention: streaming RoPE + optional fused QKV projection.
 
-    def __init__(self, config, layer_idx, mode="streaming", fuse_qkv=False):
+    Keys/values are cached un-roped; RoPE is applied per-query against the cached
+    (padded) position table, which is what lets the streaming KV shift work.
+    """
+
+    def __init__(self, config, layer_idx, fuse_qkv=False):
         super().__init__(config, layer_idx)
 
         self.fuse_qkv = fuse_qkv
-        self.mode = mode
 
         if fuse_qkv:
             # Replace separate q/k/v projections with fused QKVLinear
@@ -438,12 +440,7 @@ class Qwen3VLTextAttention(qwen3vl.Qwen3VLTextAttention):
             value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
         cos, sin = position_embeddings
-
-        if self.mode == "streaming":
-            cos_q, sin_q = cos[:, cache_position, :], sin[:, cache_position, :]
-
-        if self.mode == "non_streaming":
-            query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+        cos_q, sin_q = cos[:, cache_position, :], sin[:, cache_position, :]
 
         # Store the un-roped keys and values in cache
         if past_key_values is not None:
@@ -452,9 +449,8 @@ class Qwen3VLTextAttention(qwen3vl.Qwen3VLTextAttention):
                 key_states, value_states, self.layer_idx, cache_kwargs
             )
 
-        if self.mode == "streaming":
-            query_states = apply_mrope_emb_single(query_states, cos_q, sin_q)
-            key_states = apply_mrope_emb_single(key_states, cos, sin)
+        query_states = apply_mrope_emb_single(query_states, cos_q, sin_q)
+        key_states = apply_mrope_emb_single(key_states, cos, sin)
 
         attn_output, attn_weights = sdpa_attention_forward(
             self,
@@ -608,7 +604,6 @@ def _replace_module(
     module_path: str,
     old_module: nn.Module,
     new_class: type,
-    mode: str = "streaming",
 ) -> None:
     *parent_parts, name = module_path.split(".")
     parent = model
@@ -620,7 +615,7 @@ def _replace_module(
 
     if new_class is Qwen3VLTextAttention:
         layer_idx = getattr(old_module, "layer_idx", None)
-        new_module = new_class(config, layer_idx, mode=mode)
+        new_module = new_class(config, layer_idx)
 
         old_module = old_module.to("cpu")
         new_module.load_state_dict(old_module.state_dict(), assign=True)
@@ -647,17 +642,8 @@ def _replace_module(
     setattr(parent, name, new_module)
 
 
-def patch_for_torch_compile(
-    model: nn.Module,
-    mode: str = "streaming",
-) -> None:
-    """Patch Qwen3-VL modules for torch.compile compatibility.
-
-    Args:
-        model: The model to patch.
-        mode: "streaming" or "non_streaming".
-    """
-
+def patch_for_torch_compile(model: nn.Module) -> None:
+    """Swap the Qwen3-VL modules for their torch.compile-friendly replacements."""
     # Collect modules to replace first (avoid modifying during iteration)
     modules_to_replace = []
     for module_path, module in model.named_modules():
@@ -669,10 +655,10 @@ def patch_for_torch_compile(
             modules_to_replace.append((module_path, module, _PATCHED_CLASSES[class_name]))
 
     for module_path, module, patched_class in modules_to_replace:
-        _replace_module(model, module_path, module, patched_class, mode=mode)
+        _replace_module(model, module_path, module, patched_class)
 
 
-def fuse_expert_projections(model, mode: str = "streaming"):
+def fuse_expert_projections(model):
     n_attn = n_mlp = 0
     for layer in model.expert.layers:
         attn = layer.self_attn
@@ -680,7 +666,7 @@ def fuse_expert_projections(model, mode: str = "streaming"):
             config = attn.config if hasattr(attn, "config") else layer.self_attn.config
             layer_idx = getattr(attn, "layer_idx", 0)
             device, dtype = attn.q_proj.weight.device, attn.q_proj.weight.dtype
-            new_attn = Qwen3VLTextAttention(config, layer_idx, mode=mode, fuse_qkv=True)
+            new_attn = Qwen3VLTextAttention(config, layer_idx, fuse_qkv=True)
             new_attn.o_proj = attn.o_proj
             if hasattr(attn, "q_norm"):
                 new_attn.q_norm = attn.q_norm

@@ -1,7 +1,7 @@
 """Compose the FlashDrive feature patches onto a base Alpamayo model.
 
 FlashDrive is applied as a runtime patch: the original Alpamayo model classes
-(:class:`Alpamayo1`, :class:`Alpamayo1_5`) are left untouched, and
+(:class:`AlpamayoR1`, :class:`Alpamayo1_5`) are left untouched, and
 :func:`apply_flashdrive` synthesizes a subclass that mixes the feature patches
 ahead of the original class in the MRO. Each feature lives in its own module:
 
@@ -12,7 +12,7 @@ ahead of the original class in the MRO. Each feature lives in its own module:
 
 import torch
 from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
-from alpamayo_r1.models.alpamayo_r1 import AlpamayoR1 as Alpamayo1
+from alpamayo_r1.models.alpamayo_r1 import AlpamayoR1
 
 from flashdrive._base import FlashDriveBaseMixin
 from flashdrive.dflash import DFlashMixin
@@ -42,7 +42,7 @@ def apply_flashdrive(
         model = apply_flashdrive(model)
         model.sample_trajectories_from_flashdrive(data)
     """
-    if isinstance(model, Alpamayo1):
+    if isinstance(model, AlpamayoR1):
         model_version = "v1"
     elif isinstance(model, Alpamayo1_5):
         model_version = "v1p5"
@@ -102,7 +102,7 @@ def load_flashdrive_model(
 
     model = model_cls.from_pretrained(base_model_path, dtype=dtype)
     model = apply_flashdrive(model)
-    patch_for_torch_compile(model, mode="streaming")
+    patch_for_torch_compile(model)
     build_marlin_modules(model)
     model._patched_for_compile = True
     load_marlin_state_dict(model, paro_path)

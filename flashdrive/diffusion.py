@@ -19,16 +19,13 @@ def _euler_with_cache(
     batch_size: int,
     step_fn,
     cache_steps: list[int],
-    device: torch.device = torch.device("cpu"),
-    return_all_steps: bool = False,
-    inference_step: int = 8,
-):
+    device: torch.device,
+    inference_step: int,
+) -> torch.Tensor:
     """Euler integration that reuses the cached velocity on ``cache_steps``."""
     x = noise
     time_steps = torch.linspace(0.0, 1.0, inference_step + 1, device=device, dtype=torch.bfloat16)
     n_dim = len(self.x_dims)
-    if return_all_steps:
-        all_steps = [x]
 
     for i in range(inference_step):
         dt = time_steps[i + 1] - time_steps[i]
@@ -42,10 +39,6 @@ def _euler_with_cache(
                 self._cached_velocity = torch.empty_like(v)
             self._cached_velocity.copy_(v)
         x = x + dt * v
-        if return_all_steps:
-            all_steps.append(x)
-    if return_all_steps:
-        return torch.stack(all_steps, dim=1), time_steps
     return x
 
 
@@ -59,27 +52,16 @@ def apply_diffusion_cache_patch(diffusion_cls) -> None:
 
     @functools.wraps(_orig_sample)
     def sample(self, *args, **kwargs):
-        int_method = kwargs.get("int_method") or getattr(self, "int_method", "euler")
-        if int_method == "euler_with_cache":
-            cache_steps = kwargs.get("cache_steps")
-            assert cache_steps is not None, "cache_steps must be provided for euler_with_cache"
-            device = kwargs.get("device", torch.device("cpu"))
-            batch_size = kwargs.get("batch_size")
-            noise = kwargs.get("noise")
-            if noise is None:
-                noise = torch.randn(batch_size, *self.x_dims, device=device) * kwargs.get(
-                    "temperature", 1.0
-                )
-            return self._euler_with_cache(
-                noise=noise,
-                batch_size=batch_size,
-                step_fn=kwargs.get("step_fn"),
-                cache_steps=cache_steps,
-                device=device,
-                return_all_steps=kwargs.get("return_all_steps", False),
-                inference_step=kwargs.get("inference_step") or self.num_inference_steps,
-            )
-        return _orig_sample(self, *args, **kwargs)
+        if kwargs.get("int_method") != "euler_with_cache":
+            return _orig_sample(self, *args, **kwargs)
+        return self._euler_with_cache(
+            noise=kwargs["noise"],
+            batch_size=kwargs["batch_size"],
+            step_fn=kwargs["step_fn"],
+            cache_steps=kwargs["cache_steps"],
+            device=kwargs.get("device", torch.device("cpu")),
+            inference_step=kwargs.get("inference_step") or self.num_inference_steps,
+        )
 
     diffusion_cls.sample = sample
     diffusion_cls._flashdrive_cache_patched = True

@@ -188,7 +188,7 @@ def convert_to_streaming_window(
 class StreamingMixin:
     """FlashDrive streaming-inference behaviour (vision frame caching)."""
 
-    def _retrieve_streaming_inputs(self, input_ids):
+    def _locate_vision_ranges(self, input_ids):
         """
         Returns vision and trajectory token ranges for streaming.
 
@@ -225,8 +225,8 @@ class StreamingMixin:
 
         return vision_start_end_ids_ranges, image_token_ids_ranges, traj_and_text_ids_range
 
-    def _update_past_key_values(self):
-        """Shift KV cache: move frames 1-3 to positions 0-2."""
+    def _shift_streaming_kv_cache(self):
+        """Shift each view's KV cache: move frames 1..N-1 into slots 0..N-2."""
         for layer in self._past_key_values.layers:
             key_cache = layer.keys
             value_cache = layer.values
@@ -306,7 +306,7 @@ class StreamingMixin:
             position_ids = torch.cat([position_ids, padding_pos], dim=-1)
 
         (vision_start_end_ids_ranges, image_token_ids_ranges, traj_and_text_ids_range) = (
-            self._retrieve_streaming_inputs(input_ids[:1])
+            self._locate_vision_ranges(input_ids[:1])
         )
         cache_position = self._create_cache_position().to(device)
 
