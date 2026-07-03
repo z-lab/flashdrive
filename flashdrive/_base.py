@@ -41,7 +41,6 @@ class FlashDriveBaseMixin:
         self._cached_position_ids = None
         self._cached_streaming_attention_mask = None
         self.vision_start_end_ids_ranges = None
-        self.image_token_ids_ranges = None
         self.traj_and_text_ids_range = None
         self.is_first_prefill = True
         self.num_views = num_views
@@ -372,7 +371,7 @@ class FlashDriveBaseMixin:
         # ---- streaming first prefill: cache KV and bail out ----
         if self.is_first_prefill:
             logger.info("Streaming: First prefill - caching KV, position_ids, and attention_mask.")
-            self._first_prefill(input_ids, attention_mask, pixel_values, image_grid_thw, device)
+            self._first_prefill(input_ids, attention_mask, pixel_values, image_grid_thw)
             self._shift_streaming_kv_cache()
             self.is_first_prefill = False
             return (None, None, None) if return_extra else (None, None)

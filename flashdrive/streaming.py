@@ -10,18 +10,16 @@ import torch
 
 
 def create_streaming_attention_mask_sdpa(
-    batch_size: int,
-    cache_position: torch.Tensor,
-    kv_length: int,
     vision_start_end_ids_ranges: list[list[tuple[int, int]]],
     traj_and_text_ids_range: tuple[int, int],
+    kv_length: int,
     valid_length: int,
     device: torch.device,
-    dtype: torch.dtype = torch.float32,
+    dtype: torch.dtype,
     *,
-    extended: bool = False,
+    extended: bool,
 ) -> torch.Tensor:
-    """Create the 4D streaming-VLM attention mask for SDPA.
+    """Create the 4D streaming-VLM attention mask for SDPA (batch dim broadcasts).
 
     Query structure: [V0_F3] + [V1_F3] + ... + [Traj+Text]
     KV structure:    [System] + per-view blocks + [Traj+Text]
@@ -45,15 +43,6 @@ def create_streaming_attention_mask_sdpa(
     Traj+Text        |  ■  |  ■  ■  ■  ■|  ■  ■  ■  ■|  ■  ■  ■  ■|  ■  ■  ■  ■|     ◣     |
     """
     num_views = len(vision_start_end_ids_ranges)
-    query_length = cache_position.shape[0]
-
-    min_val = torch.finfo(dtype).min
-    attention_mask = torch.full(
-        (batch_size, 1, query_length, kv_length),
-        min_val,
-        dtype=dtype,
-        device=device,
-    )
 
     # Per-view KV ranges: extended pulls the start back to the prior view's end
     # (capturing camera/frame-label tokens); tight uses the view's own frames.
@@ -85,6 +74,10 @@ def create_streaming_attention_mask_sdpa(
     traj_start_kv, traj_end_kv = traj_and_text_ids_range
     traj_length = traj_end_kv - traj_start_kv
     query_view_mapping.append((q_offset, q_offset + traj_length, num_views, True, traj_start_kv))
+
+    query_length = q_offset + traj_length
+    min_val = torch.finfo(dtype).min
+    attention_mask = torch.full((1, 1, query_length, kv_length), min_val, dtype=dtype, device=device)
 
     for q_start, q_end, view_idx, is_traj_text, frame_start_kv in query_view_mapping:
         region_length = q_end - q_start
@@ -179,92 +172,65 @@ class StreamingMixin:
     """FlashDrive streaming-inference behaviour (vision frame caching)."""
 
     def _locate_vision_ranges(self, input_ids):
-        """
-        Returns vision and trajectory token ranges for streaming.
+        """Locate the per-view frame ranges and the trailing traj/text range.
 
-        Returns:
-            vision_start_end_ids_ranges: Per-view list of frame ranges [num_views][num_frames_per_view]
-            image_token_ids_ranges: Per-view list of image token ranges
-            traj_and_text_ids_range: (start, end) tuple for trajectory and text tokens
+        Returns ``(vision_start_end_ids_ranges, traj_and_text_ids_range)``: per-view
+        lists of ``[VS]..[VE]`` frame ranges (end-exclusive), and the (start, end)
+        of everything after the last vision block.
         """
         vision_start_end_ids_ranges = [[] for _ in range(self.num_views)]
-        image_token_ids_ranges = [[] for _ in range(self.num_views)]
 
-        vision_start_token_id = self.tokenizer.encode("<|vision_start|>")[0]
-        vision_end_token_id = self.tokenizer.encode("<|vision_end|>")[0]
+        vision_starts = torch.where(input_ids == self.tokenizer.encode("<|vision_start|>")[0])[1]
+        vision_ends = torch.where(input_ids == self.tokenizer.encode("<|vision_end|>")[0])[1]
 
-        vision_start_token_mask = input_ids == vision_start_token_id
-        vision_end_token_mask = input_ids == vision_end_token_id
-
-        all_vision_start_token_ids = torch.where(vision_start_token_mask)[1]
-        all_vision_end_token_ids = torch.where(vision_end_token_mask)[1]
-
-        for frame_idx, (vision_start, vision_end) in enumerate(
-            zip(all_vision_start_token_ids, all_vision_end_token_ids)
-        ):
+        for frame_idx, (vision_start, vision_end) in enumerate(zip(vision_starts, vision_ends)):
             view_idx = frame_idx // self.num_frames_per_view
             vision_start_end_ids_ranges[view_idx].append(
                 (vision_start.item(), vision_end.item() + 1)
             )
-            image_token_ids_ranges[view_idx].append((vision_start.item() + 1, vision_end.item()))
 
-        last_vision_end_id = all_vision_end_token_ids[-1]
-        traj_and_text_ids_range = (last_vision_end_id.item() + 1, self.prefill_seq_length)
-
-        return vision_start_end_ids_ranges, image_token_ids_ranges, traj_and_text_ids_range
+        traj_and_text_ids_range = (vision_ends[-1].item() + 1, self.prefill_seq_length)
+        return vision_start_end_ids_ranges, traj_and_text_ids_range
 
     def _shift_streaming_kv_cache(self):
-        """Shift each view's KV cache: move frames 1..N-1 into slots 0..N-2."""
+        """Shift each view's KV cache: move frame blocks 1..N-1 into slots 0..N-2.
+
+        Blocks are disjoint and shifted in ascending order (each source is read
+        before it is overwritten), so no intermediate copies are needed.
+        """
         for layer in self._past_key_values.layers:
-            key_cache = layer.keys
-            value_cache = layer.values
-
-            for i in range(self.num_views):
-                for k in range(self.num_frames_per_view - 1):
-                    dst_start, dst_end = self.image_token_ids_ranges[i][k]
-                    src_start, src_end = self.image_token_ids_ranges[i][k + 1]
-                    dst_start -= 1
-                    dst_end += 1
-                    src_start -= 1
-                    src_end += 1
-
-                    key_cache[:, :, dst_start:dst_end, :].copy_(
-                        key_cache[:, :, src_start:src_end, :].clone()
+            for view_ranges in self.vision_start_end_ids_ranges:
+                for (dst_start, dst_end), (src_start, src_end) in zip(
+                    view_ranges[:-1], view_ranges[1:]
+                ):
+                    layer.keys[:, :, dst_start:dst_end, :].copy_(
+                        layer.keys[:, :, src_start:src_end, :]
                     )
-                    value_cache[:, :, dst_start:dst_end, :].copy_(
-                        value_cache[:, :, src_start:src_end, :].clone()
+                    layer.values[:, :, dst_start:dst_end, :].copy_(
+                        layer.values[:, :, src_start:src_end, :]
                     )
 
     def _create_cache_position(self) -> torch.Tensor:
-        if self.is_first_prefill:
-            return torch.arange(0, self.prefill_seq_length)
-        else:
-            cache_position = []
-            for i in range(self.num_views):
-                start, end = self.vision_start_end_ids_ranges[i][-1]
-                cache_position.append(torch.arange(start, end))
-            cache_position.append(
-                torch.arange(self.traj_and_text_ids_range[0], self.traj_and_text_ids_range[1])
-            )
-            return torch.cat(cache_position, dim=0)
+        """Cache positions of a streaming window: each view's last-frame slot + traj/text."""
+        cache_position = [
+            torch.arange(start, end)
+            for start, end in (ranges[-1] for ranges in self.vision_start_end_ids_ranges)
+        ]
+        cache_position.append(
+            torch.arange(self.traj_and_text_ids_range[0], self.traj_and_text_ids_range[1])
+        )
+        return torch.cat(cache_position, dim=0)
 
-    def _ensure_streaming_attention_mask(
-        self,
-        cache_position: torch.Tensor,
-        device: torch.device,
-        dtype: torch.dtype = torch.bfloat16,
-    ) -> torch.Tensor:
+    def _ensure_streaming_attention_mask(self) -> torch.Tensor:
         """Build (and cache) the streaming attention mask for the active backbone."""
         if self._cached_streaming_attention_mask is None:
             self._cached_streaming_attention_mask = create_streaming_attention_mask_sdpa(
-                batch_size=1,
-                cache_position=cache_position,
-                kv_length=self.max_cache_len,
                 vision_start_end_ids_ranges=self.vision_start_end_ids_ranges,
                 traj_and_text_ids_range=self.traj_and_text_ids_range,
+                kv_length=self.max_cache_len,
                 valid_length=self.prefill_seq_length,
-                device=device,
-                dtype=dtype,
+                device=self._cached_position_ids.device,
+                dtype=torch.bfloat16,
                 extended=self.extended_vision_ranges,
             )
         return self._cached_streaming_attention_mask
@@ -275,10 +241,10 @@ class StreamingMixin:
         attention_mask: torch.Tensor,
         pixel_values: torch.Tensor,
         image_grid_thw: torch.Tensor,
-        device: torch.device,
     ):
         """Run the full first-window prefill: cache KV, the padded position table,
         and the per-view vision ranges that every later streaming window reuses."""
+        device = input_ids.device
         image_embeds, deepstack_image_embeds = self.vlm.model.visual(
             pixel_values, grid_thw=image_grid_thw
         )
@@ -292,22 +258,17 @@ class StreamingMixin:
             padding_pos = last_pos + torch.arange(1, padding_length + 1, device=device)
             position_ids = torch.cat([position_ids, padding_pos], dim=-1)
 
-        (vision_start_end_ids_ranges, image_token_ids_ranges, traj_and_text_ids_range) = (
-            self._locate_vision_ranges(input_ids[:1])
-        )
-        cache_position = self._create_cache_position().to(device)
-
         self._cached_position_ids = position_ids
-        self.vision_start_end_ids_ranges = vision_start_end_ids_ranges
-        self.image_token_ids_ranges = image_token_ids_ranges
-        self.traj_and_text_ids_range = traj_and_text_ids_range
+        self.vision_start_end_ids_ranges, self.traj_and_text_ids_range = (
+            self._locate_vision_ranges(input_ids)
+        )
 
         self.vlm.model.language_model(
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
             attention_mask=attention_mask,
             past_key_values=self._past_key_values,
-            cache_position=cache_position,
+            cache_position=torch.arange(input_ids.shape[1], device=device),
             visual_pos_masks=image_mask[..., 0],
             deepstack_visual_embeds=deepstack_image_embeds,
             streaming_attention_mask=None,

@@ -630,9 +630,7 @@ class DFlashMixin:
             cache_position=cache_position,
             visual_pos_masks=visual_pos_masks,
             deepstack_image_embeds=deepstack_image_embeds,
-            streaming_attention_mask=self._ensure_streaming_attention_mask(
-                cache_position, device
-            ),
+            streaming_attention_mask=self._ensure_streaming_attention_mask(),
         )
 
         num_input_tokens = self.prefill_seq_length
