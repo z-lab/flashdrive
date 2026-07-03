@@ -72,6 +72,7 @@ def create_inputs(helper: ModuleType, args, processor) -> list[dict]:
     vision_start_id = processor.tokenizer.convert_tokens_to_ids("<|vision_start|>")
     vision_end_id = processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
 
+    ego_keys = ("ego_history_xyz", "ego_history_rot", "ego_future_xyz", "ego_future_rot")
     inputs_list = []
     for window_idx in range(args.num_steps):
         t0 = args.t0_us + window_idx * args.time_step_us
@@ -91,7 +92,6 @@ def create_inputs(helper: ModuleType, args, processor) -> list[dict]:
             return_dict=True,
             return_tensors="pt",
         )
-        ego_keys = ("ego_history_xyz", "ego_history_rot", "ego_future_xyz", "ego_future_rot")
         model_inputs = {"tokenized_data": inputs, **{k: data[k] for k in ego_keys}}
         if streaming and window_idx > 0:
             model_inputs = convert_to_streaming_window(model_inputs, vision_start_id, vision_end_id)
@@ -100,12 +100,12 @@ def create_inputs(helper: ModuleType, args, processor) -> list[dict]:
     return inputs_list
 
 
-def calc_min_ade(gt_future_xyz, pred_xyz):
+def calc_min_ade(gt_future_xyz, pred_xyz) -> tuple[float, int]:
     """Return (min ADE, sample index) of the predicted trajectories vs ground truth."""
     gt_xy = gt_future_xyz.cpu()[0, 0, :, :2].T.numpy()
     pred_xy = pred_xyz.cpu().numpy()[0, 0, :, :, :2].transpose(0, 2, 1)
     diff = np.linalg.norm(pred_xy - gt_xy[None, ...], axis=1).mean(-1)
-    return diff.min(), diff.argmin()
+    return float(diff.min()), int(diff.argmin())
 
 
 def make_sample_fn(helper: ModuleType, model, args) -> Callable:
@@ -139,14 +139,14 @@ def run_inference(sample: Callable, model_inputs, log=True) -> float:
     """Run one rollout; return its minADE."""
     with torch.autocast("cuda", dtype=torch.bfloat16):
         pred_xyz, _, extra = sample(model_inputs)
-        if pred_xyz is None:  # streaming first prefill only caches KV
-            return float("inf")
-        min_ade, min_ade_idx = calc_min_ade(model_inputs["ego_future_xyz"], pred_xyz)
+    if pred_xyz is None:  # streaming first prefill only caches KV
+        return float("inf")
 
+    min_ade, min_ade_idx = calc_min_ade(model_inputs["ego_future_xyz"], pred_xyz)
     if log:
         logger.info(f"Chain-of-Causation:\n{extra['cot'][0][0][min_ade_idx]}")
         logger.info(f"MinADE: {min_ade}")
-    return float(min_ade)
+    return min_ade
 
 
 def run(sample: Callable, all_inputs: list[dict], warmup_steps: int) -> None:
@@ -207,7 +207,11 @@ def main() -> None:
         default=1,
         help="Number of trajectory samples to draw per step.",
     )
-    parser.add_argument("--clip_id", default="87147a1b-3eef-4c25-94d2-ec7718a49a7a")
+    parser.add_argument(
+        "--clip_id",
+        default="87147a1b-3eef-4c25-94d2-ec7718a49a7a",
+        help="PhysicalAI-AV clip to evaluate.",
+    )
     parser.add_argument("--t0_us", type=int, default=1_700_000, help="Clip start time (us).")
     parser.add_argument("--time_step_us", type=int, default=100_000, help="Window stride (us).")
     parser.add_argument("--device", default="cuda")
