@@ -10,9 +10,12 @@ import argparse
 import importlib
 import logging
 import time
-from typing import Any, NamedTuple
+from collections.abc import Callable
+from types import ModuleType
+from typing import NamedTuple
 
 import numpy as np
+import physical_ai_av
 import torch
 
 # Importing flashdrive also applies, as a side effect, the torch 2.9 Conv3D->Linear
@@ -36,14 +39,12 @@ VERSIONS = {
     "v1": {
         "match": "r1",
         "package": "alpamayo_r1",
-        "model_module": "alpamayo_r1.models.alpamayo_r1",
         "model_cls": "AlpamayoR1",
         "camera_conditioned": False,
     },
     "v1p5": {
         "match": "1.5",
         "package": "alpamayo1_5",
-        "model_module": "alpamayo1_5.models.alpamayo1_5",
         "model_cls": "Alpamayo1_5",
         "camera_conditioned": True,
     },
@@ -58,10 +59,10 @@ CACHE_STEPS = [3, 4, 5, 6]
 class Release(NamedTuple):
     """Resolved handles for one Alpamayo release, built by :func:`load_release`."""
 
-    cfg: dict
-    helper: Any  # the release's ``helper`` module
-    load_dataset: Any  # its ``load_physical_aiavdataset`` function
+    helper: ModuleType  # the release's ``helper`` module
+    load_dataset: Callable  # its ``load_physical_aiavdataset`` function
     model_cls: type  # the Alpamayo model class
+    camera_conditioned: bool  # whether prompts take camera indices
 
 
 def _is_optimized(model_path: str) -> bool:
@@ -90,23 +91,21 @@ def load_release(model_path: str) -> Release:
     load_dataset = importlib.import_module(
         f"{pkg}.load_physical_aiavdataset"
     ).load_physical_aiavdataset
-    model_cls = getattr(importlib.import_module(cfg["model_module"]), cfg["model_cls"])
-    return Release(cfg, helper, load_dataset, model_cls)
+    # Both releases lay out their model module as <package>.models.<package>.
+    model_cls = getattr(importlib.import_module(f"{pkg}.models.{pkg}"), cfg["model_cls"])
+    return Release(helper, load_dataset, model_cls, cfg["camera_conditioned"])
 
 
-def create_inputs(release: Release, args, processor):
+def create_inputs(release: Release, args, processor) -> list[dict]:
     """Build per-window model inputs.
 
     Optimized (streaming) runs keep window 0 as the full 16-frame prefill and convert
     windows 1+ to the 4-frame streaming form; the stock baseline uses full windows.
     """
-    import physical_ai_av
-
     streaming = _is_optimized(args.model_path)
     avdi = physical_ai_av.PhysicalAIAVDatasetInterface()
-    if streaming:
-        vision_start_id = processor.tokenizer.convert_tokens_to_ids("<|vision_start|>")
-        vision_end_id = processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
+    vision_start_id = processor.tokenizer.convert_tokens_to_ids("<|vision_start|>")
+    vision_end_id = processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
 
     inputs_list = []
     for window_idx in range(args.num_steps):
@@ -115,7 +114,7 @@ def create_inputs(release: Release, args, processor):
         frames = data["image_frames"].flatten(0, 1)  # (4, 4, C, H, W) -> (16, C, H, W)
 
         # Some releases condition the prompt on camera indices; others do not.
-        if release.cfg["camera_conditioned"]:
+        if release.camera_conditioned:
             messages = release.helper.create_message(frames, camera_indices=data["camera_indices"])
         else:
             messages = release.helper.create_message(frames)
@@ -151,7 +150,7 @@ def calc_min_ade(gt_future_xyz, pred_xyz):
 
 
 @torch.inference_mode()
-def run_inference(release: Release, args, model, model_inputs, log=True):
+def run_inference(release: Release, args, model, model_inputs, log=True) -> float:
     """Run one rollout (stock baseline or optimized FlashDrive); return its minADE."""
     data = release.helper.to_device(model_inputs, "cuda")
     with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -178,12 +177,13 @@ def run_inference(release: Release, args, model, model_inputs, log=True):
         min_ade, min_ade_idx = calc_min_ade(model_inputs["ego_future_xyz"], pred_xyz)
 
     if log:
-        logger.info("Chain-of-Causation:\n%s", extra["cot"][0][0][min_ade_idx])
+        logger.info(f"Chain-of-Causation:\n{extra['cot'][0][0][min_ade_idx]}")
         logger.info(f"MinADE: {min_ade}")
     return float(min_ade)
 
 
-def run(release: Release, args, model, processor):
+def run(release: Release, args, model, processor) -> None:
+    """Warm up, then time per-window inference and report minADE + latency stats."""
     logger.info("Loading inputs...")
     all_inputs = create_inputs(release, args, processor)
 
@@ -208,7 +208,7 @@ def run(release: Release, args, model, processor):
     )
 
 
-def build_model(release: Release, args):
+def build_model(release: Release, args) -> torch.nn.Module:
     """Construct the model: the full optimized FlashDrive stack or a stock baseline."""
     if _is_optimized(args.model_path):
         # W4A8 (PARO) + FlashDrive patches + expert fusion + DFlash drafting, in one call.
@@ -224,7 +224,7 @@ def build_model(release: Release, args):
     return model.to(args.device).eval()
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--model_path",
@@ -233,8 +233,14 @@ def main():
         "(nvidia) checkpoint runs the stock model. The version is inferred from the name "
         "('R1' -> Alpamayo 1, '1.5' -> Alpamayo 1.5); -PARO/-DFlash are derived from it.",
     )
-    parser.add_argument("--num_steps", type=int, default=120)
-    parser.add_argument("--warmup_steps", type=int, default=3)
+    parser.add_argument("--num_steps", type=int, default=120, help="Total windows to run.")
+    parser.add_argument(
+        "--warmup_steps",
+        type=int,
+        default=3,
+        help="Initial windows excluded from the metrics. Must be >= 1 on optimized runs: "
+        "window 0 only prefills the streaming cache and returns no trajectories.",
+    )
     parser.add_argument(
         "--num_traj_samples",
         type=int,
@@ -242,8 +248,8 @@ def main():
         help="Number of trajectory samples to draw per step.",
     )
     parser.add_argument("--clip_id", default="87147a1b-3eef-4c25-94d2-ec7718a49a7a")
-    parser.add_argument("--t0_us", type=int, default=1_700_000)
-    parser.add_argument("--time_step_us", type=int, default=100_000)
+    parser.add_argument("--t0_us", type=int, default=1_700_000, help="Clip start time (us).")
+    parser.add_argument("--time_step_us", type=int, default=100_000, help="Window stride (us).")
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
 
