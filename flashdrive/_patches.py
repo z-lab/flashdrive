@@ -33,7 +33,6 @@ class StaticLayer(cache_utils.CacheLayerMixin):
         self._max_batch_size = max_batch_size
 
     def lazy_initialization(self, key_states, value_states):
-
         self.dtype, self.device = key_states.dtype, key_states.device
         # Use pre-configured max_batch_size (allows pre-allocating for multi-sample decode)
         self.max_batch_size = max(self._max_batch_size, key_states.shape[0])
@@ -494,24 +493,13 @@ class Qwen3VLTextMLP(qwen3vl.Qwen3VLTextMLP):
 
 
 class Qwen3VLTextModel(qwen3vl.Qwen3VLTextModel):
-    def set_capture_layer_ids(self, layer_ids: list[int] | None):
-        """Configure which layer hidden states to capture during forward.
+    def set_capture_layer_ids(self, layer_ids: list[int]):
+        """Configure which layer hidden states to return in ``hidden_states``.
 
-        This is torch.compile-friendly because the set is a constant determined
-        before compilation — the compiler traces ``if layer_idx in set`` as
-        static control flow.
-
-        Args:
-            layer_ids: Layer indices whose hidden states should be returned in
-                ``BaseModelOutputWithPast.hidden_states``.  Pass ``None`` to
-                disable capturing.
+        torch.compile-friendly: the set is a constant determined before
+        compilation, so ``layer_idx in set`` traces as static control flow.
         """
-        if layer_ids:
-            self._capture_layer_ids = layer_ids
-            self._capture_layer_ids_set = set(layer_ids)  # O(1) lookup
-        else:
-            self._capture_layer_ids = None
-            self._capture_layer_ids_set = set()
+        self._capture_layer_ids = set(layer_ids)
 
     def forward(
         self,
@@ -551,7 +539,7 @@ class Qwen3VLTextModel(qwen3vl.Qwen3VLTextModel):
 
         hidden_states = inputs_embeds
         captured: list[torch.Tensor] = []
-        _do_capture = hasattr(self, "_capture_layer_ids") and self._capture_layer_ids is not None
+        capture_ids = getattr(self, "_capture_layer_ids", ())
         for layer_idx, decoder_layer in enumerate(self.layers):
             hidden_states = decoder_layer(
                 hidden_states,
@@ -562,18 +550,13 @@ class Qwen3VLTextModel(qwen3vl.Qwen3VLTextModel):
                 position_embeddings=position_embeddings,
             )
             # Capture specific layers for DFlash draft context (compile-friendly)
-            if _do_capture and layer_idx in self._capture_layer_ids_set:
+            if layer_idx in capture_ids:
                 captured.append(hidden_states)
             if deepstack_visual_embeds is not None and layer_idx < len(deepstack_visual_embeds):
                 flat_hidden = hidden_states.view(-1, hidden_states.shape[-1])
                 flat_hidden.index_add_(
                     0, self._cached_deepstack_indices, deepstack_visual_embeds[layer_idx]
                 )
-
-        # Store captured states on the model instance so they can be read
-        # after a VLM-level forward (VLM wrapper doesn't propagate hidden_states).
-        if captured:
-            self._last_captured_hidden_states = tuple(captured)
 
         return BaseModelOutputWithPast(
             last_hidden_state=self.norm(hidden_states),
@@ -659,14 +642,13 @@ def patch_for_torch_compile(model: nn.Module) -> None:
 
 
 def fuse_expert_projections(model):
-    n_attn = n_mlp = 0
+    """Fuse the action expert's q/k/v and gate/up projections for fewer GEMM launches."""
     for layer in model.expert.layers:
         attn = layer.self_attn
         if hasattr(attn, "q_proj") and not getattr(attn, "fuse_qkv", False):
-            config = attn.config if hasattr(attn, "config") else layer.self_attn.config
             layer_idx = getattr(attn, "layer_idx", 0)
             device, dtype = attn.q_proj.weight.device, attn.q_proj.weight.dtype
-            new_attn = Qwen3VLTextAttention(config, layer_idx, fuse_qkv=True)
+            new_attn = Qwen3VLTextAttention(attn.config, layer_idx, fuse_qkv=True)
             new_attn.o_proj = attn.o_proj
             if hasattr(attn, "q_norm"):
                 new_attn.q_norm = attn.q_norm
@@ -682,21 +664,11 @@ def fuse_expert_projections(model):
                     new_attn.qkv_proj.bias[q_s : q_s + k_s].copy_(attn.k_proj.bias)
                     new_attn.qkv_proj.bias[q_s + k_s :].copy_(attn.v_proj.bias)
             layer.self_attn = new_attn.to(device=device, dtype=dtype)
-            n_attn += 1
 
         mlp = layer.mlp
         if hasattr(mlp, "gate_proj") and not getattr(mlp, "fuse_gate_up", False):
-            config = mlp.config if hasattr(mlp, "config") else getattr(layer, "config", None)
-            if config is None:
-                from types import SimpleNamespace
-
-                config = SimpleNamespace(
-                    hidden_size=mlp.gate_proj.in_features,
-                    intermediate_size=mlp.gate_proj.out_features,
-                    hidden_act=getattr(mlp, "hidden_act", "silu"),
-                )
             device, dtype = mlp.gate_proj.weight.device, mlp.gate_proj.weight.dtype
-            new_mlp = Qwen3VLTextMLP(config, fuse_gate_up=True)
+            new_mlp = Qwen3VLTextMLP(mlp.config, fuse_gate_up=True)
             new_mlp.down_proj = mlp.down_proj
             new_mlp.act_fn = mlp.act_fn
             with torch.no_grad():
@@ -707,7 +679,6 @@ def fuse_expert_projections(model):
                     new_mlp.gate_up_proj.bias[:g_s].copy_(mlp.gate_proj.bias)
                     new_mlp.gate_up_proj.bias[g_s:].copy_(mlp.up_proj.bias)
             layer.mlp = new_mlp.to(device=device, dtype=dtype)
-            n_mlp += 1
 
 
 # Apply at import time: replace Conv3d-based patch_embed with Linear version globally.

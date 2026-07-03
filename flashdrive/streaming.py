@@ -200,10 +200,8 @@ class StreamingMixin:
         vision_start_end_ids_ranges = [[] for _ in range(self.num_views)]
         image_token_ids_ranges = [[] for _ in range(self.num_views)]
 
-        vision_start_token = "<|vision_start|>"
-        vision_end_token = "<|vision_end|>"
-        vision_start_token_id = self.tokenizer.encode(vision_start_token)[0]
-        vision_end_token_id = self.tokenizer.encode(vision_end_token)[0]
+        vision_start_token_id = self.tokenizer.encode("<|vision_start|>")[0]
+        vision_end_token_id = self.tokenizer.encode("<|vision_end|>")[0]
 
         vision_start_token_mask = input_ids == vision_start_token_id
         vision_end_token_mask = input_ids == vision_end_token_id
@@ -291,7 +289,8 @@ class StreamingMixin:
         image_grid_thw: torch.Tensor,
         device: torch.device,
     ):
-
+        """Run the full first-window prefill: cache KV, the padded position table,
+        and the per-view vision ranges that every later streaming window reuses."""
         image_embeds, deepstack_image_embeds = self.vlm.model.visual(
             pixel_values, grid_thw=image_grid_thw
         )
@@ -315,7 +314,7 @@ class StreamingMixin:
         self.image_token_ids_ranges = image_token_ids_ranges
         self.traj_and_text_ids_range = traj_and_text_ids_range
 
-        _ = self.vlm.model.language_model(
+        self.vlm.model.language_model(
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
             attention_mask=attention_mask,
@@ -325,7 +324,7 @@ class StreamingMixin:
             deepstack_visual_embeds=deepstack_image_embeds,
             streaming_attention_mask=None,
             use_cache=True,
-        ).last_hidden_state[:, -1]
+        )
 
         if hasattr(self.vlm.model.visual, "_cached_pos_embeds"):
             delattr(self.vlm.model.visual, "_cached_pos_embeds")

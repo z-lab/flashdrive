@@ -44,7 +44,6 @@ class FlashDriveBaseMixin:
         self.image_token_ids_ranges = None
         self.traj_and_text_ids_range = None
         self.is_first_prefill = True
-        self._torch_compile = "max-autotune"
         self.num_views = num_views
         self.num_frames_per_view = num_frames_per_view
 
@@ -262,11 +261,7 @@ class FlashDriveBaseMixin:
     def _sample_actions_and_format(
         self,
         *,
-        action_position_ids: torch.Tensor,
         action_start_pos: torch.Tensor,
-        cur_pos: int,
-        batch_size: int,
-        num_samples: int,
         num_traj_samples: int,
         num_traj_sets: int,
         ego_history_xyz: torch.Tensor,
@@ -274,9 +269,13 @@ class FlashDriveBaseMixin:
         output_ids: torch.Tensor,
         diffusion_kwargs: dict[str, Any] | None,
         return_extra: bool,
-        device: torch.device,
     ):
         """Action-expert diffusion sampling + trajectory formatting (shared tail)."""
+        device = output_ids.device
+        batch_size = ego_history_xyz.shape[0]
+        num_samples = num_traj_samples * num_traj_sets
+        cur_pos = action_start_pos[0].item()
+
         indices = torch.arange(self._past_key_values.max_cache_len, device=device).expand(
             num_samples, -1
         )
@@ -291,7 +290,7 @@ class FlashDriveBaseMixin:
         sampled_action = self._action(
             total_samples=batch_size * num_samples,
             device=device,
-            position_ids=action_position_ids,
+            position_ids=self._cached_position_ids,
             cache_position=cache_position,
             attention_mask=attention_mask,
             diffusion_kwargs=diffusion_kwargs,
@@ -330,9 +329,12 @@ class FlashDriveBaseMixin:
         torch_compile: str = "max-autotune",
         return_extra: bool = False,
     ):
-        """The fully-optimized FlashDrive rollout: streaming prefill + DFlash decode +
-        action-expert diffusion. The first call per stream only prefills the KV cache
-        and returns ``(None, None)`` (plus ``None`` extra when ``return_extra``)."""
+        """Run the fully-optimized FlashDrive rollout on one window.
+
+        Streaming prefill + DFlash speculative decode + action-expert diffusion.
+        The first call per stream only prefills the KV cache and returns
+        ``(None, None)`` (plus ``None`` extra when ``return_extra``).
+        """
         self._torch_compile = torch_compile
         if torch_compile and not hasattr(self, "_patched_for_compile"):
             patch_for_torch_compile(self)
@@ -407,14 +409,8 @@ class FlashDriveBaseMixin:
         if num_samples > 1:
             self._past_key_values.expand_batch()
 
-        action_start_pos = self.prefill_seq_length + (traj_start_pos - seq_len) + 1
-
         result = self._sample_actions_and_format(
-            action_position_ids=self._cached_position_ids,
-            action_start_pos=action_start_pos,
-            cur_pos=action_start_pos[0].item(),
-            batch_size=batch_size,
-            num_samples=num_samples,
+            action_start_pos=self.prefill_seq_length + (traj_start_pos - seq_len) + 1,
             num_traj_samples=num_traj_samples,
             num_traj_sets=num_traj_sets,
             ego_history_xyz=ego_history_xyz,
@@ -422,7 +418,6 @@ class FlashDriveBaseMixin:
             output_ids=output_ids,
             diffusion_kwargs=diffusion_kwargs,
             return_extra=return_extra,
-            device=device,
         )
 
         self._shift_streaming_kv_cache()

@@ -47,9 +47,10 @@ def sample_tokens(logits: torch.Tensor, traj_mask: _TrajectoryTokenMask) -> torc
     return torch.argmax(logits, dim=-1)
 
 
-def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
-    cos = cos.unsqueeze(unsqueeze_dim)
-    sin = sin.unsqueeze(unsqueeze_dim)
+def apply_rotary_pos_emb(q, k, cos, sin):
+    """RoPE where q covers only the tail positions of the (context + noise) k span."""
+    cos = cos.unsqueeze(1)
+    sin = sin.unsqueeze(1)
     q_len = q.size(-2)
     q_embed = (q * cos[..., -q_len:, :]) + (rotate_half(q) * sin[..., -q_len:, :])
     k_embed = (k * cos) + (rotate_half(k) * sin)
@@ -162,9 +163,7 @@ class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
         output_attentions: Optional[bool] = False,
         use_cache: Optional[bool] = False,
         cache_position: Optional[torch.LongTensor] = None,
-        position_embeddings: Optional[
-            tuple[torch.Tensor, torch.Tensor]
-        ] = None,  # necessary, but kept here for BC
+        position_embeddings: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> torch.Tensor:
         residual = hidden_states
@@ -311,6 +310,9 @@ class DFlashMixin:
         self._dflash_traj_mask = _TrajectoryTokenMask(
             traj_token_offset=self.config.traj_token_start_idx,
             traj_vocab_size=self.config.traj_vocab_size,
+        )
+        self._dflash_stop_token_id = self.tokenizer.convert_tokens_to_ids(
+            to_special_token("cot_end")
         )
 
         self._dflash_capture_initialized = False
@@ -468,13 +470,13 @@ class DFlashMixin:
         num_input_tokens: int,
         target_hidden: torch.Tensor,
         max_new_tokens: int,
-        stop_token_id: int,
-        position_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, int]:
         device = output_ids.device
         bsz = output_ids.shape[0]
         block_size = self._dflash_block_size
         context_len = self._dflash_context_len
+        stop_token_id = self._dflash_stop_token_id
+        position_ids = self._cached_position_ids
         max_length = num_input_tokens + max_new_tokens
 
         # The draft always sees positions [0, context_len + block_size) — it has no cache.
@@ -618,14 +620,11 @@ class DFlashMixin:
         first_token = sample_tokens(logits.unsqueeze(1), self._dflash_traj_mask)
         dflash_output_ids[:, num_input_tokens : num_input_tokens + 1] = first_token
 
-        cot_end_token_id = self.tokenizer.convert_tokens_to_ids(to_special_token("cot_end"))
         dflash_output_ids, cur_seq_len = self._dflash_decode_loop(
             output_ids=dflash_output_ids,
             num_input_tokens=num_input_tokens,
             target_hidden=target_hidden,
             max_new_tokens=max_new_tokens,
-            stop_token_id=cot_end_token_id,
-            position_ids=self._cached_position_ids,
         )
 
         # Feed the trajectory-start token through the target so its KV is cached
