@@ -49,10 +49,6 @@ VERSIONS = {
     },
 }
 
-# Optimized checkpoints live under the z-lab org; upstream (nvidia) ones are stock.
-DEFAULT_MODEL_PATH = "z-lab/Alpamayo-1.5-10B"
-OPTIMIZED_ORG = "z-lab"
-
 # Fixed optimized-path diffusion config.
 MAX_NEW_TOKENS = 128
 DIFFUSION_STEPS = 8
@@ -69,8 +65,8 @@ class Version(NamedTuple):
 
 
 def _is_optimized(model_path: str) -> bool:
-    """True for a z-lab (optimized) checkpoint; False for a stock baseline."""
-    return model_path.split("/", 1)[0].lower() == OPTIMIZED_ORG
+    """True for a z-lab (optimized) checkpoint; False for a stock (nvidia) baseline."""
+    return model_path.split("/", 1)[0].lower() == "z-lab"
 
 
 def _detect_version(model_path: str) -> str:
@@ -232,7 +228,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--model_path",
-        default=DEFAULT_MODEL_PATH,
+        default="z-lab/Alpamayo-1.5-10B",
         help="Base checkpoint. A z-lab checkpoint runs optimized FlashDrive; an upstream "
         "(nvidia) checkpoint runs the stock model. The version is inferred from the name "
         "('R1' -> Alpamayo 1, '1.5' -> Alpamayo 1.5); -PARO/-DFlash are derived from it.",
