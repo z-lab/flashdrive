@@ -1,9 +1,9 @@
 """ParoQuant W4A8 (INT4 weight + INT8 activation) quantization for inference.
 
-Self-contained: the rotation + quantized linear modules, the surgery that swaps a
-model's linears for the Marlin W4A8 path (``build_marlin_modules``), and the
-checkpoint weight loader (``load_marlin_state_dict``). The end-to-end orchestration
-lives in :func:`flashdrive.load_flashdrive_model`. Built on the external ``paroquant``
+Self-contained: the rotation + quantized linear modules and
+``apply_paro_quantization``, which swaps a model's linears for the Marlin W4A8 path
+and fills them from a pre-quantized checkpoint. The end-to-end orchestration lives
+in :func:`flashdrive.load_flashdrive_model`. Built on the external ``paroquant``
 package's rotation CUDA kernel (``torch.ops.rotation.rotate``, registered by importing
 ``paroquant.kernels.cuda``) and vLLM's Marlin kernels.
 
@@ -161,32 +161,26 @@ def _iter_linears(module):
         yield from _iter_linears(child)
 
 
-def build_marlin_modules(model) -> int:
-    """Replace the VLM language-model linears with the rotation + Marlin W4A8 path.
+def apply_paro_quantization(model, checkpoint_path: str) -> None:
+    """Quantize the VLM language model from a pre-quantized PARO checkpoint.
 
-    Structure only (empty buffers) — the model is expected to be already prepared by
-    the caller (e.g. flashdrive-applied and compile-patched), and weights are loaded
-    afterwards via ``load_marlin_state_dict``. The action expert stays in unquantized
-    bf16 by design. Returns the number of quantized linears created.
+    Swaps every language-model linear for the rotation + Marlin W4A8 path, then
+    fills the buffers from ``checkpoint_path`` (a local dir or hub repo). The model
+    is expected to be already prepared by the caller (FlashDrive-applied and
+    patched); the action expert stays in unquantized bf16 by design.
     """
-    n_quantized = 0
+    from safetensors.torch import load_file
+
     for layer in model.vlm.model.language_model.layers:
         for parent, name, linear in list(_iter_linears(layer)):
             quantized = RotateLinearInt4(linear.in_features, linear.out_features)
             setattr(parent, name, BF16RotateLinearWrapper(quantized))
-            n_quantized += 1
-    return n_quantized
 
-
-def load_marlin_state_dict(model, save_path: str) -> None:
-    """Fill a Marlin-structured model with weights from a saved checkpoint dir/repo."""
-    from safetensors.torch import load_file
-
-    save_dir = Path(save_path)
+    save_dir = Path(checkpoint_path)
     if not save_dir.is_dir():
         from huggingface_hub import snapshot_download
 
-        save_dir = Path(snapshot_download(save_path))
+        save_dir = Path(snapshot_download(checkpoint_path))
     safetensor_files = sorted(save_dir.glob("model*.safetensors"))
     if not safetensor_files:
         raise FileNotFoundError(f"No model*.safetensors shards found in {save_dir}.")
@@ -206,4 +200,4 @@ def load_marlin_state_dict(model, save_path: str) -> None:
     del sd
 
 
-__all__ = ["build_marlin_modules", "load_marlin_state_dict"]
+__all__ = ["apply_paro_quantization"]

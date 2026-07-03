@@ -16,6 +16,7 @@ from typing import NamedTuple
 import torch
 from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
 from alpamayo_r1.models.alpamayo_r1 import AlpamayoR1
+from transformers import PretrainedConfig
 
 from flashdrive._base import FlashDriveBaseMixin
 from flashdrive._patches import fuse_expert_projections, patch_for_torch_compile
@@ -60,53 +61,45 @@ _BACKBONE_TRAITS = {
 }
 
 
-def load_flashdrive_model(
-    base_model_path: str,
-    *,
-    model_cls,
-    device: str = "cuda",
-    dtype: torch.dtype = torch.bfloat16,
-):
-    """Load the fully-optimized FlashDrive model in one call.
+def resolve_model_class(model_path: str) -> type:
+    """Resolve the Alpamayo model class from a checkpoint's ``model_type``."""
+    model_type = PretrainedConfig.get_config_dict(model_path)[0]["model_type"]
+    model_classes = {cls.config_class.model_type: cls for cls in _BACKBONE_TRAITS}
+    if model_type not in model_classes:
+        raise ValueError(
+            f"Unsupported model type {model_type!r}; supported: {sorted(model_classes)}."
+        )
+    return model_classes[model_type]
 
-    Mixes the FlashDrive rollout onto the model loaded from ``base_model_path``,
-    patches the backbone modules, swaps in the W4A8 Marlin modules and loads the
-    PARO weights, fuses the action expert's projections, and attaches the DFlash
-    draft model. The quantized and draft checkpoints are derived from the base by
-    suffix (``-PARO`` / ``-DFlash``).
+
+def load_flashdrive_model(base_model_path: str, device: str = "cuda"):
+    """Load the fully-optimized FlashDrive model from its base checkpoint.
+
+    The model class is resolved from the checkpoint's ``model_type``; the quantized
+    and draft checkpoints are derived from the base by suffix (``-PARO`` /
+    ``-DFlash``). Mixes the FlashDrive rollout onto the model, patches the backbone
+    modules, quantizes the language model (W4A8), fuses the action expert's
+    projections, and attaches the DFlash draft model.
     """
     # Deferred: importing flashdrive.quantization JIT-builds the paroquant CUDA
     # kernel (needs nvcc), so `import flashdrive` stays lightweight without it.
-    from flashdrive.quantization import build_marlin_modules, load_marlin_state_dict
+    from flashdrive.quantization import apply_paro_quantization
 
-    model = model_cls.from_pretrained(base_model_path, dtype=dtype)
+    model_cls = resolve_model_class(base_model_path)
+    traits = _BACKBONE_TRAITS[model_cls]
 
-    for base_cls, traits in _BACKBONE_TRAITS.items():
-        if isinstance(model, base_cls):
-            break
-    else:
-        raise ValueError(f"Unsupported model: {model.__class__.__name__}")
-
-    model.__class__ = type(
-        f"FlashDrive{model.__class__.__name__}",
-        (FlashDriveMixin, model.__class__),
-        {},
-    )
+    model = model_cls.from_pretrained(base_model_path, dtype=torch.bfloat16)
+    model.__class__ = type(f"FlashDrive{model_cls.__name__}", (FlashDriveMixin, model_cls), {})
     model._init_flashdrive_state(extended_vision_ranges=traits.extended_vision_ranges)
     # The streaming rollout requires the patched Qwen3-VL forwards (streaming RoPE,
     # streaming_attention_mask), so patching precedes everything else.
     patch_for_torch_compile(model)
     # Add euler_with_cache support to the model's diffusion (for action caching).
-    if getattr(model, "diffusion", None) is not None:
-        apply_diffusion_cache_patch(type(model.diffusion))
+    apply_diffusion_cache_patch(type(model.diffusion))
     if traits.force_sdpa:  # see _BackboneTraits.force_sdpa for the why
-        try:
-            model.vlm.model.language_model.config._attn_implementation = "sdpa"
-        except AttributeError:
-            pass
+        model.vlm.model.language_model.config._attn_implementation = "sdpa"
 
-    build_marlin_modules(model)
-    load_marlin_state_dict(model, f"{base_model_path}-PARO")
+    apply_paro_quantization(model, f"{base_model_path}-PARO")
     model = model.to(device).eval()
 
     fuse_expert_projections(model)
@@ -114,4 +107,4 @@ def load_flashdrive_model(
     return model
 
 
-__all__ = ["load_flashdrive_model"]
+__all__ = ["load_flashdrive_model", "resolve_model_class"]

@@ -20,7 +20,7 @@ import torch
 
 # Importing flashdrive also applies, as a side effect, the torch 2.9 Conv3D->Linear
 # fix (in flashdrive._patches) that the stock baseline path relies on too.
-from flashdrive import load_flashdrive_model
+from flashdrive import load_flashdrive_model, resolve_model_class
 from flashdrive.streaming import convert_to_streaming_window
 
 logging.basicConfig(
@@ -39,13 +39,11 @@ RELEASES = [
     {
         "match": "r1",
         "package": "alpamayo_r1",
-        "model_cls": "AlpamayoR1",
         "camera_conditioned": False,
     },
     {
         "match": "1.5",
         "package": "alpamayo1_5",
-        "model_cls": "Alpamayo1_5",
         "camera_conditioned": True,
     },
 ]
@@ -61,7 +59,6 @@ class Release(NamedTuple):
 
     helper: ModuleType  # the release's ``helper`` module
     load_dataset: Callable  # its ``load_physical_aiavdataset`` function
-    model_cls: type  # the Alpamayo model class
     camera_conditioned: bool  # whether prompts take camera indices
 
 
@@ -75,7 +72,7 @@ def _match_release(model_path: str) -> dict:
     name = model_path.lower()
     matches = [cfg for cfg in RELEASES if cfg["match"] in name]
     if len(matches) != 1:
-        expected = ", ".join(f"{cfg['match']!r} ({cfg['model_cls']})" for cfg in RELEASES)
+        expected = ", ".join(f"{cfg['match']!r} ({cfg['package']})" for cfg in RELEASES)
         raise ValueError(
             f"Cannot infer the Alpamayo release from {model_path!r}; "
             f"the name must contain exactly one of: {expected}."
@@ -91,9 +88,7 @@ def load_release(model_path: str) -> Release:
     load_dataset = importlib.import_module(
         f"{pkg}.load_physical_aiavdataset"
     ).load_physical_aiavdataset
-    # Both releases lay out their model module as <package>.models.<package>.
-    model_cls = getattr(importlib.import_module(f"{pkg}.models.{pkg}"), cfg["model_cls"])
-    return Release(helper, load_dataset, model_cls, cfg["camera_conditioned"])
+    return Release(helper, load_dataset, cfg["camera_conditioned"])
 
 
 def create_inputs(release: Release, args, processor) -> list[dict]:
@@ -208,16 +203,15 @@ def run(release: Release, args, model, processor) -> None:
     )
 
 
-def build_model(release: Release, args) -> torch.nn.Module:
+def build_model(args) -> torch.nn.Module:
     """Construct the model: the full optimized FlashDrive stack or a stock baseline."""
     if _is_optimized(args.model_path):
         # W4A8 (PARO) + FlashDrive patches + expert fusion + DFlash drafting, in one
         # call; the -PARO/-DFlash checkpoints are derived from the base by suffix.
-        return load_flashdrive_model(
-            args.model_path, model_cls=release.model_cls, device=args.device
-        )
+        return load_flashdrive_model(args.model_path, device=args.device)
 
-    model = release.model_cls.from_pretrained(args.model_path, dtype=torch.bfloat16)
+    model_cls = resolve_model_class(args.model_path)
+    model = model_cls.from_pretrained(args.model_path, dtype=torch.bfloat16)
     return model.to(args.device).eval()
 
 
@@ -251,7 +245,7 @@ def main() -> None:
     args = parser.parse_args()
 
     release = load_release(args.model_path)
-    model = build_model(release, args)
+    model = build_model(args)
     processor = release.helper.get_processor(model.tokenizer)
     run(release, args, model, processor)
 
