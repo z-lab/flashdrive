@@ -13,6 +13,7 @@ saving) is not part of inference and has been removed.
 
 from __future__ import annotations
 
+import functools
 import logging
 from pathlib import Path
 
@@ -22,23 +23,18 @@ import torch.nn as nn
 
 logger = logging.getLogger(__name__)
 
-_apply_awq_marlin_linear = None
 
-
+@functools.cache
 def _marlin_linear_fn():
-    """Lazily import and cache vLLM's Marlin AWQ kernel.
+    """Lazily import vLLM's Marlin AWQ kernel (cached after the first call).
 
-    Kept out of module import so ``import flashdrive`` doesn't require vLLM; cached
-    here so the (heavy) import doesn't re-run on every ``MarlinW4A8Linear.forward``.
+    Kept out of module import so ``import flashdrive`` doesn't require vLLM.
     """
-    global _apply_awq_marlin_linear
-    if _apply_awq_marlin_linear is None:
-        from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-            apply_awq_marlin_linear,
-        )
+    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+        apply_awq_marlin_linear,
+    )
 
-        _apply_awq_marlin_linear = apply_awq_marlin_linear
-    return _apply_awq_marlin_linear
+    return apply_awq_marlin_linear
 
 
 class Rotation(nn.Module):
@@ -167,12 +163,6 @@ class BF16RotateLinearWrapper(nn.Module):
             out = self.rotate_linear(x.to(torch.float16))
         return out.to(input_dtype)
 
-    def __getattr__(self, name: str):
-        try:
-            return super().__getattr__(name)
-        except AttributeError:
-            return getattr(self.rotate_linear, name)
-
 
 def _iter_linears(module):
     for name, child in module.named_children():
@@ -200,21 +190,19 @@ def build_marlin_modules(model) -> int:
 
 def load_marlin_state_dict(model, save_path: str) -> None:
     """Fill a Marlin-structured model with weights from a saved checkpoint dir/repo."""
+    from safetensors.torch import load_file
+
     save_dir = Path(save_path)
     if not save_dir.is_dir():
         from huggingface_hub import snapshot_download
 
         save_dir = Path(snapshot_download(save_path))
     safetensor_files = sorted(save_dir.glob("model*.safetensors"))
-    if safetensor_files:
-        from safetensors.torch import load_file
-
-        sd = {}
-        for f in safetensor_files:
-            sd.update(load_file(str(f), device="cpu"))
-    else:
-        pt_file = save_dir / "pytorch_model.bin"
-        sd = torch.load(str(pt_file), map_location="cpu", weights_only=True)
+    if not safetensor_files:
+        raise FileNotFoundError(f"No model*.safetensors shards found in {save_dir}.")
+    sd = {}
+    for f in safetensor_files:
+        sd.update(load_file(str(f), device="cpu"))
 
     missing, unexpected = model.load_state_dict(sd, strict=False)
     if missing:

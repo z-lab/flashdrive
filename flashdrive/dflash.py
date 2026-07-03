@@ -304,7 +304,6 @@ class DFlashMixin:
         self._draft_model = draft_model
         self._dflash_block_size = draft_model.block_size
         self._dflash_context_len = draft_model.context_len
-        self._dflash_target_layer_ids = draft_model.target_layer_ids
         self._dflash_mask_token_id = mask_token_id
 
         self._dflash_traj_mask = _TrajectoryTokenMask(
@@ -315,20 +314,15 @@ class DFlashMixin:
             to_special_token("cot_end")
         )
 
-        self._dflash_capture_initialized = False
+        # The (patched) text model captures the draft's context layers during forward.
+        self.vlm.model.language_model.set_capture_layer_ids(draft_model.target_layer_ids)
 
         logger.info(
             f"DFlash configured: block_size={self._dflash_block_size}, "
             f"context_len={self._dflash_context_len}, "
-            f"target_layers={self._dflash_target_layer_ids}, "
+            f"target_layers={draft_model.target_layer_ids}, "
             f"mask_token_id={self._dflash_mask_token_id}"
         )
-
-    def _ensure_capture_layers(self):
-        """Lazily configure the (patched) text model to capture the draft's context layers."""
-        if not self._dflash_capture_initialized:
-            self.vlm.model.language_model.set_capture_layer_ids(self._dflash_target_layer_ids)
-            self._dflash_capture_initialized = True
 
     # =========================== Compiled Functions ===========================
 

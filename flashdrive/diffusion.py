@@ -59,7 +59,7 @@ def apply_diffusion_cache_patch(diffusion_cls) -> None:
             batch_size=kwargs["batch_size"],
             step_fn=kwargs["step_fn"],
             cache_steps=kwargs["cache_steps"],
-            device=kwargs.get("device", torch.device("cpu")),
+            device=kwargs["device"],
             inference_step=kwargs.get("inference_step") or self.num_inference_steps,
         )
 

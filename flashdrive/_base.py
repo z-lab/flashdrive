@@ -22,7 +22,7 @@ from alpamayo1_5.models.token_utils import (
     to_special_token,
 )
 
-from flashdrive._patches import StaticCache, patch_for_torch_compile
+from flashdrive._patches import StaticCache
 
 logger = logging.getLogger(__name__)
 
@@ -32,11 +32,11 @@ class FlashDriveBaseMixin:
 
     def _init_flashdrive_state(
         self,
-        model_version: str = "v1",
+        extended_vision_ranges: bool = False,
         num_views: int = 4,
         num_frames_per_view: int = 4,
     ):
-        self.model_version = model_version
+        self.extended_vision_ranges = extended_vision_ranges
         self._past_key_values = None
         self._cached_position_ids = None
         self._cached_streaming_attention_mask = None
@@ -85,12 +85,11 @@ class FlashDriveBaseMixin:
 
     def _setup_static_cache(self, max_cache_len: int, max_batch_size: int):
         """Lazily create the shared StaticCache (persistent across streaming windows)."""
-        if not hasattr(self, "_past_key_values") or self._past_key_values is None:
+        if self._past_key_values is None:
             self._past_key_values = StaticCache(
                 config=self.vlm.config,
                 max_cache_len=max_cache_len,
                 max_batch_size=max_batch_size,
-                offloading=False,
             )
 
     # =========================== Compiled Functions ===========================
@@ -194,12 +193,12 @@ class FlashDriveBaseMixin:
     def _action(
         self,
         total_samples: int,
-        device: torch.device,
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         cache_position: torch.Tensor,
         diffusion_kwargs: dict[str, Any] | None = None,
     ) -> torch.Tensor:
+        device = cache_position.device
         num_action_tokens = self.num_action_tokens
         # Noise is freshly sampled each call (not copied from an input), so it lives
         # outside _compiled_step's input buffers; the closure captures it once.
@@ -289,7 +288,6 @@ class FlashDriveBaseMixin:
 
         sampled_action = self._action(
             total_samples=batch_size * num_samples,
-            device=device,
             position_ids=self._cached_position_ids,
             cache_position=cache_position,
             attention_mask=attention_mask,
@@ -336,10 +334,6 @@ class FlashDriveBaseMixin:
         ``(None, None)`` (plus ``None`` extra when ``return_extra``).
         """
         self._torch_compile = torch_compile
-        if torch_compile and not hasattr(self, "_patched_for_compile"):
-            patch_for_torch_compile(self)
-            self._patched_for_compile = True
-        self._ensure_capture_layers()
 
         tokenized = data["tokenized_data"]
         input_ids = tokenized["input_ids"]

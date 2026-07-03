@@ -131,7 +131,7 @@ def convert_to_streaming_window(
     num_views: int = 4,
     num_frames_per_view: int = 4,
 ) -> dict:
-    """Convert an N-frame prefill window to streaming format (sets is_prefill=False).
+    """Convert an N-frame prefill window to the streaming form used by windows 1+.
 
     Keeps each view's last frame's ``[VS]...[VE]`` vision block plus everything after
     the final ``[VE]`` (traj tokens, user prompt), dropping earlier frames. Works for
@@ -159,10 +159,7 @@ def convert_to_streaming_window(
     keep_mask[ve_positions[-1] + 1 :] = True
     new_input_ids = input_ids[keep_mask].unsqueeze(0)
 
-    patches_per_image = [int(image_grid_thw[i].prod()) for i in range(len(image_grid_thw))]
-    patch_cumsum = [0]
-    for p in patches_per_image:
-        patch_cumsum.append(patch_cumsum[-1] + p)
+    patch_cumsum = [0, *image_grid_thw.prod(dim=-1).cumsum(0).tolist()]
     kept_pixel_values = torch.cat(
         [pixel_values[patch_cumsum[i] : patch_cumsum[i + 1]] for i in keep_indices]
     )
@@ -175,14 +172,7 @@ def convert_to_streaming_window(
         "image_grid_thw": kept_grid,
     }
 
-    return {
-        "tokenized_data": new_tokenized,
-        "ego_history_xyz": window["ego_history_xyz"],
-        "ego_history_rot": window["ego_history_rot"],
-        "ego_future_xyz": window["ego_future_xyz"],
-        "ego_future_rot": window["ego_future_rot"],
-        "is_prefill": False,
-    }
+    return {**window, "tokenized_data": new_tokenized}
 
 
 class StreamingMixin:
@@ -264,10 +254,8 @@ class StreamingMixin:
         device: torch.device,
         dtype: torch.dtype = torch.bfloat16,
     ) -> torch.Tensor:
-        """Build (and cache) the streaming attention mask for the active model version."""
+        """Build (and cache) the streaming attention mask for the active backbone."""
         if self._cached_streaming_attention_mask is None:
-            # v1.5 (Cosmos) uses extended view ranges (camera/frame-label tokens);
-            # v1 (Qwen3-VL) uses tight per-frame ranges.
             self._cached_streaming_attention_mask = create_streaming_attention_mask_sdpa(
                 batch_size=1,
                 cache_position=cache_position,
@@ -277,7 +265,7 @@ class StreamingMixin:
                 valid_length=self.prefill_seq_length,
                 device=device,
                 dtype=dtype,
-                extended=(self.model_version == "v1p5"),
+                extended=self.extended_vision_ranges,
             )
         return self._cached_streaming_attention_mask
 
@@ -326,12 +314,7 @@ class StreamingMixin:
             use_cache=True,
         )
 
-        if hasattr(self.vlm.model.visual, "_cached_pos_embeds"):
-            delattr(self.vlm.model.visual, "_cached_pos_embeds")
-
-        for block in self.vlm.model.visual.blocks:
-            if hasattr(block.attn, "_num_chunks"):
-                delattr(block.attn, "_num_chunks")
-
-        if hasattr(self.vlm.model.language_model, "_cached_deepstack_indices"):
-            delattr(self.vlm.model.language_model, "_cached_deepstack_indices")
+        # The 16-frame first prefill leaves shape-specific caches behind; later
+        # windows run 4 frames, so reset them.
+        self.vlm.model.visual.reset_shape_caches()
+        self.vlm.model.language_model.reset_shape_caches()

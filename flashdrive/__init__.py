@@ -10,12 +10,15 @@ ahead of the original class in the MRO. Each feature lives in its own module:
 * :class:`flashdrive.dflash.DFlashMixin` — speculative decoding
 """
 
+from typing import NamedTuple
+
 import torch
 from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
 from alpamayo_r1.models.alpamayo_r1 import AlpamayoR1
 
 from flashdrive._base import FlashDriveBaseMixin
-from flashdrive.dflash import DFlashMixin
+from flashdrive._patches import fuse_expert_projections, patch_for_torch_compile
+from flashdrive.dflash import DFlashMixin, setup_dflash_for_model
 from flashdrive.diffusion import apply_diffusion_cache_patch
 from flashdrive.streaming import StreamingMixin
 
@@ -29,12 +32,34 @@ class FlashDriveMixin(FlashDriveBaseMixin, StreamingMixin, DFlashMixin):
     """
 
 
-def apply_flashdrive(
-    model,
-    *,
-    num_views=4,
-    num_frames_per_view=4,
-):
+class _BackboneTraits(NamedTuple):
+    """Where the supported Alpamayo backbones diverge.
+
+    extended_vision_ranges: the Cosmos (Alpamayo 1.5) prompt places camera-name /
+        frame-label text between vision blocks, so the streaming attention mask must
+        extend each view's KV range back over those tokens. Qwen3-VL (Alpamayo 1 / R1)
+        packs frames back-to-back and uses tight per-frame ranges.
+    force_sdpa: DFlash's multi-token block verify builds its mask via
+        ``create_causal_mask``, whose result under flash_attention_2 vs sdpa is
+        consumed differently by the two backbones. Empirically Cosmos needs the
+        explicit sdpa mask (flash_attention_2 -> None -> non-causal block -> garbage),
+        while Qwen3-VL needs flash_attention_2 (sdpa's explicit mask makes it emit an
+        empty CoT).
+    """
+
+    extended_vision_ranges: bool
+    force_sdpa: bool
+
+
+# One row per supported backbone; everything downstream branches on these traits,
+# never on a version identity. Supporting a new Alpamayo release is one new row.
+_BACKBONE_TRAITS = {
+    AlpamayoR1: _BackboneTraits(extended_vision_ranges=False, force_sdpa=False),
+    Alpamayo1_5: _BackboneTraits(extended_vision_ranges=True, force_sdpa=True),
+}
+
+
+def apply_flashdrive(model):
     """Apply FlashDrive optimizations to any ReasoningVLA model.
 
     Usage:
@@ -42,12 +67,11 @@ def apply_flashdrive(
         model = apply_flashdrive(model)
         model.sample_trajectories_from_flashdrive(data)
     """
-    if isinstance(model, AlpamayoR1):
-        model_version = "v1"
-    elif isinstance(model, Alpamayo1_5):
-        model_version = "v1p5"
+    for model_cls, traits in _BACKBONE_TRAITS.items():
+        if isinstance(model, model_cls):
+            break
     else:
-        raise ValueError(f"Unsupported model version: {model.__class__.__name__}")
+        raise ValueError(f"Unsupported model: {model.__class__.__name__}")
 
     original_cls = model.__class__
     patched_cls = type(
@@ -56,22 +80,15 @@ def apply_flashdrive(
         {},
     )
     model.__class__ = patched_cls
-    model._init_flashdrive_state(
-        model_version=model_version,
-        num_views=num_views,
-        num_frames_per_view=num_frames_per_view,
-    )
+    model._init_flashdrive_state(extended_vision_ranges=traits.extended_vision_ranges)
+    # The streaming rollout requires the patched Qwen3-VL forwards (streaming RoPE,
+    # streaming_attention_mask), so patching is part of applying FlashDrive.
+    patch_for_torch_compile(model)
     # Add euler_with_cache support to the model's diffusion (for action caching).
     if getattr(model, "diffusion", None) is not None:
         apply_diffusion_cache_patch(type(model.diffusion))
 
-    # DFlash's multi-token block verify builds its mask via create_causal_mask,
-    # whose result under flash_attention_2 vs sdpa is consumed differently by the two
-    # VLM backbones. Empirically the Cosmos backbone (Alpamayo 1.5) needs the explicit
-    # mask that sdpa produces (flash_attention_2 -> None -> non-causal block -> garbage),
-    # while the Qwen3-VL backbone (Alpamayo 1 / R1) needs flash_attention_2 (sdpa's
-    # explicit mask makes it emit an empty CoT). So force sdpa only for v1.5.
-    if model_version == "v1p5":
+    if traits.force_sdpa:  # see _BackboneTraits.force_sdpa for the why
         try:
             model.vlm.model.language_model.config._attn_implementation = "sdpa"
         except AttributeError:
@@ -96,15 +113,11 @@ def load_flashdrive_model(
     """
     # Deferred: importing flashdrive.quantization JIT-builds the paroquant CUDA
     # kernel (needs nvcc), so `import flashdrive` stays lightweight without it.
-    from flashdrive._patches import fuse_expert_projections, patch_for_torch_compile
-    from flashdrive.dflash import setup_dflash_for_model
     from flashdrive.quantization import build_marlin_modules, load_marlin_state_dict
 
     model = model_cls.from_pretrained(base_model_path, dtype=dtype)
     model = apply_flashdrive(model)
-    patch_for_torch_compile(model)
     build_marlin_modules(model)
-    model._patched_for_compile = True
     load_marlin_state_dict(model, paro_path)
     model = model.to(device).eval()
 
