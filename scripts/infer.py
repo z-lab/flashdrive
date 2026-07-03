@@ -32,23 +32,23 @@ logger = logging.getLogger(__name__)
 # Enable TF32 matmul for better perf on Ampere+ GPUs.
 torch.set_float32_matmul_precision("high")
 
-# Per-version registry. Adding a new Alpamayo release is one entry here. The version is
-# inferred from the checkpoint name via ``match``; the DFlash (draft) and PARO (W4A8)
-# variants are derived from the base by suffix (-DFlash / -PARO).
-VERSIONS = {
-    "v1": {
+# Release registry: one entry per supported Alpamayo release, matched against the
+# checkpoint name via ``match``. The DFlash (draft) and PARO (W4A8) variants are
+# derived from the base checkpoint by suffix (-DFlash / -PARO).
+RELEASES = [
+    {
         "match": "r1",
         "package": "alpamayo_r1",
         "model_cls": "AlpamayoR1",
         "camera_conditioned": False,
     },
-    "v1p5": {
+    {
         "match": "1.5",
         "package": "alpamayo1_5",
         "model_cls": "Alpamayo1_5",
         "camera_conditioned": True,
     },
-}
+]
 
 # Fixed optimized-path diffusion config.
 MAX_NEW_TOKENS = 128
@@ -70,14 +70,14 @@ def _is_optimized(model_path: str) -> bool:
     return model_path.split("/", 1)[0].lower() == "z-lab"
 
 
-def _detect_version(model_path: str) -> str:
-    """Infer the Alpamayo version key from a checkpoint name (e.g. 'R1' -> v1)."""
+def _match_release(model_path: str) -> dict:
+    """Find the unique release entry whose ``match`` tag appears in the name."""
     name = model_path.lower()
-    matches = [v for v, c in VERSIONS.items() if c["match"] in name]
+    matches = [cfg for cfg in RELEASES if cfg["match"] in name]
     if len(matches) != 1:
-        expected = ", ".join(f"{c['match']!r} ({v})" for v, c in VERSIONS.items())
+        expected = ", ".join(f"{cfg['match']!r} ({cfg['model_cls']})" for cfg in RELEASES)
         raise ValueError(
-            f"Cannot infer the Alpamayo version from {model_path!r}; "
+            f"Cannot infer the Alpamayo release from {model_path!r}; "
             f"the name must contain exactly one of: {expected}."
         )
     return matches[0]
@@ -85,7 +85,7 @@ def _detect_version(model_path: str) -> str:
 
 def load_release(model_path: str) -> Release:
     """Import the Alpamayo package matching ``model_path`` and return its handles."""
-    cfg = VERSIONS[_detect_version(model_path)]
+    cfg = _match_release(model_path)
     pkg = cfg["package"]
     helper = importlib.import_module(f"{pkg}.helper")
     load_dataset = importlib.import_module(
@@ -230,7 +230,7 @@ def main() -> None:
         "--model_path",
         default="z-lab/Alpamayo-1.5-10B",
         help="Base checkpoint. A z-lab checkpoint runs optimized FlashDrive; an upstream "
-        "(nvidia) checkpoint runs the stock model. The version is inferred from the name "
+        "(nvidia) checkpoint runs the stock model. The release is inferred from the name "
         "('R1' -> Alpamayo 1, '1.5' -> Alpamayo 1.5); -PARO/-DFlash are derived from it.",
     )
     parser.add_argument("--num_steps", type=int, default=120, help="Total windows to run.")
