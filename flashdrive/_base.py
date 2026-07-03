@@ -22,7 +22,7 @@ from alpamayo1_5.models.token_utils import (
 )
 
 from flashdrive._patches import StaticCache, patch_for_torch_compile
-from flashdrive.diffusion import apply_diffusion_cache_patch
+from flashdrive.diffusion import DiffusionCacheMixin
 
 logger = logging.getLogger(__name__)
 
@@ -51,8 +51,13 @@ class FlashDriveBaseMixin:
         # The streaming rollout requires the patched Qwen3-VL forwards (streaming
         # RoPE, streaming_attention_mask), so patching is part of initialization.
         patch_for_torch_compile(self)
-        # Add euler_with_cache support to the diffusion (for action caching).
-        apply_diffusion_cache_patch(type(self.diffusion))
+        # Action caching: mix euler_with_cache support ahead of the diffusion's
+        # class — a per-instance drop-in subclass, like the model itself.
+        if not isinstance(self.diffusion, DiffusionCacheMixin):
+            diffusion_cls = type(self.diffusion)
+            self.diffusion.__class__ = type(
+                f"FlashDrive{diffusion_cls.__name__}", (DiffusionCacheMixin, diffusion_cls), {}
+            )
         if force_sdpa:  # see _BackboneTraits.force_sdpa in flashdrive/__init__.py
             self.vlm.model.language_model.config._attn_implementation = "sdpa"
 
