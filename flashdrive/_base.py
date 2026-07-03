@@ -22,7 +22,8 @@ from alpamayo1_5.models.token_utils import (
     to_special_token,
 )
 
-from flashdrive._patches import StaticCache
+from flashdrive._patches import StaticCache, patch_for_torch_compile
+from flashdrive.diffusion import apply_diffusion_cache_patch
 
 logger = logging.getLogger(__name__)
 
@@ -30,21 +31,31 @@ logger = logging.getLogger(__name__)
 class FlashDriveBaseMixin:
     """Feature-agnostic FlashDrive machinery shared by all rollouts."""
 
-    def _init_flashdrive_state(
+    def _init_flashdrive(
         self,
         extended_vision_ranges: bool = False,
+        force_sdpa: bool = False,
         num_views: int = 4,
         num_frames_per_view: int = 4,
     ):
+        """Initialize FlashDrive state and patch the backbone for the streaming rollout."""
         self.extended_vision_ranges = extended_vision_ranges
         self._past_key_values = None
         self._cached_position_ids = None
         self._cached_streaming_attention_mask = None
-        self.vision_start_end_ids_ranges = None
-        self.traj_and_text_ids_range = None
+        self.frame_ranges = None
+        self.traj_text_range = None
         self.is_first_prefill = True
         self.num_views = num_views
         self.num_frames_per_view = num_frames_per_view
+
+        # The streaming rollout requires the patched Qwen3-VL forwards (streaming
+        # RoPE, streaming_attention_mask), so patching is part of initialization.
+        patch_for_torch_compile(self)
+        # Add euler_with_cache support to the diffusion (for action caching).
+        apply_diffusion_cache_patch(type(self.diffusion))
+        if force_sdpa:  # see _BackboneTraits.force_sdpa in flashdrive/__init__.py
+            self.vlm.model.language_model.config._attn_implementation = "sdpa"
 
     # =========================== Properties ===========================
 

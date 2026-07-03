@@ -9,8 +9,9 @@ dispatches to. This module also defines the small Qwen3-based draft network
 """
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable, NamedTuple, Optional
+from typing import NamedTuple, Optional
 
 import torch
 from alpamayo1_5.models.token_utils import to_special_token
@@ -260,73 +261,57 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
         return self.norm(hidden_states)
 
 
-def load_dflash_draft_model(
-    draft_model_name_or_path: str,
-    device: str | torch.device = "cuda",
-    dtype: torch.dtype = torch.bfloat16,
-) -> DFlashDraftModel:
-    """Load a DFlash draft checkpoint; its config must define ``mask_token_id``."""
-    logger.info(f"Loading DFlash draft model from {draft_model_name_or_path}")
-
-    draft_model = (
-        DFlashDraftModel.from_pretrained(draft_model_name_or_path, dtype=dtype).to(device).eval()
-    )
-    if getattr(draft_model.config, "mask_token_id", None) is None:
-        raise ValueError(f"{draft_model_name_or_path!r} config defines no mask_token_id.")
-
-    logger.info(
-        f"DFlash model loaded: {draft_model.config.num_hidden_layers} layers, "
-        f"block_size={draft_model.block_size}, mask_token_id={draft_model.config.mask_token_id}"
-    )
-    return draft_model
-
-
-def setup_dflash_for_model(model: nn.Module, draft_model_name_or_path: str) -> nn.Module:
-    """Load the draft model and wire DFlash speculative decoding onto ``model``."""
-    device = next(model.parameters()).device
-    dtype = next(model.parameters()).dtype
-
-    draft_model = load_dflash_draft_model(draft_model_name_or_path, device=device, dtype=dtype)
-    mask_token_id = draft_model.config.mask_token_id
-
-    # The mask token sits one past the target's vocabulary; grow the embedding table.
-    vocab_size = model.vlm.get_input_embeddings().weight.shape[0]
-    if mask_token_id == vocab_size:
-        logger.info(f"[DFlash] Resizing embeddings from {vocab_size} to {vocab_size + 1}")
-        model.vlm.resize_token_embeddings(vocab_size + 1)
-    elif mask_token_id > vocab_size:
-        raise ValueError(f"mask_token_id={mask_token_id} is out of vocabulary range ({vocab_size}).")
-
-    model.setup_dflash(draft_model, mask_token_id)
-
-    # The draft checkpoint ships the exact mask-token embedding it was trained with;
-    # load it into the target's embedding table (from a local dir or the hub).
-    mask_emb_file = Path(draft_model_name_or_path) / "mask_embedding.pt"
-    if not mask_emb_file.exists():
-        from huggingface_hub import hf_hub_download
-
-        mask_emb_file = Path(hf_hub_download(draft_model_name_or_path, "mask_embedding.pt"))
-    logger.info(f"[DFlash] Loading mask embedding from {mask_emb_file}")
-    mask_emb = torch.load(mask_emb_file, map_location=device, weights_only=True)
-    embeddings = model.vlm.get_input_embeddings()
-    with torch.no_grad():
-        embeddings.weight[mask_token_id] = mask_emb.to(dtype=embeddings.weight.dtype)
-
-    return model
-
-
 class DFlashMixin:
     """FlashDrive draft-model speculative decoding behaviour."""
 
     # =========================== Setup ===========================
 
-    def setup_dflash(self, draft_model: torch.nn.Module, mask_token_id: int):
-        """Attach the draft model; block size / context / capture layers come from it."""
+    def setup_dflash(self, checkpoint_path: str):
+        """Load a DFlash draft checkpoint and wire speculative decoding onto the model.
+
+        The draft's config must define ``mask_token_id``; block size, context length,
+        and the target capture layers all come from the checkpoint.
+        """
+        device = next(self.parameters()).device
+        dtype = next(self.parameters()).dtype
+
+        logger.info(f"Loading DFlash draft model from {checkpoint_path}")
+        draft_model = (
+            DFlashDraftModel.from_pretrained(checkpoint_path, dtype=dtype)
+            .to(device)
+            .eval()
+        )
+        mask_token_id = getattr(draft_model.config, "mask_token_id", None)
+        if mask_token_id is None:
+            raise ValueError(f"{checkpoint_path!r} config defines no mask_token_id.")
+
+        # The mask token sits one past the target's vocabulary; grow the embedding table.
+        vocab_size = self.vlm.get_input_embeddings().weight.shape[0]
+        if mask_token_id == vocab_size:
+            logger.info(f"[DFlash] Resizing embeddings from {vocab_size} to {vocab_size + 1}")
+            self.vlm.resize_token_embeddings(vocab_size + 1)
+        elif mask_token_id > vocab_size:
+            raise ValueError(
+                f"mask_token_id={mask_token_id} is out of vocabulary range ({vocab_size})."
+            )
+
+        # The draft checkpoint ships the exact mask-token embedding it was trained with;
+        # load it into the target's embedding table (from a local dir or the hub).
+        mask_emb_file = Path(checkpoint_path) / "mask_embedding.pt"
+        if not mask_emb_file.exists():
+            from huggingface_hub import hf_hub_download
+
+            mask_emb_file = Path(hf_hub_download(checkpoint_path, "mask_embedding.pt"))
+        logger.info(f"[DFlash] Loading mask embedding from {mask_emb_file}")
+        mask_emb = torch.load(mask_emb_file, map_location=device, weights_only=True)
+        embeddings = self.vlm.get_input_embeddings()
+        with torch.no_grad():
+            embeddings.weight[mask_token_id] = mask_emb.to(dtype=embeddings.weight.dtype)
+
         self._draft_model = draft_model
         self._dflash_block_size = draft_model.block_size
         self._dflash_context_len = draft_model.context_len
         self._dflash_mask_token_id = mask_token_id
-
         self._dflash_traj_mask = _TrajectoryTokenMask(
             traj_token_offset=self.config.traj_token_start_idx,
             traj_vocab_size=self.config.traj_vocab_size,
@@ -334,6 +319,9 @@ class DFlashMixin:
         self._dflash_stop_token_id = self.tokenizer.convert_tokens_to_ids(
             to_special_token("cot_end")
         )
+        # Resolved from the model's own tokenizer: the "." stop heuristic must not
+        # assume a particular vocabulary (13 happens to be "." for Qwen, not Cosmos).
+        self._dflash_period_token_id = self.tokenizer.encode(".")[0]
 
         # The (patched) text model captures the draft's context layers during forward.
         self.vlm.model.language_model.set_capture_layer_ids(draft_model.target_layer_ids)
@@ -354,7 +342,7 @@ class DFlashMixin:
         cache_position: torch.Tensor,
         visual_pos_masks: torch.Tensor,
         deepstack_image_embeds: list[torch.Tensor],
-        streaming_attention_mask: torch.Tensor | None = None,
+        streaming_attention_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         def make_fn(b):
             def dflash_prefill_fn():
@@ -488,8 +476,9 @@ class DFlashMixin:
         temperature: float,
         top_p: float,
     ) -> tuple[torch.Tensor, int]:
+        """Draft/verify blocks until ``<cot_end>``, a trailing period, or the budget."""
         device = output_ids.device
-        bsz = output_ids.shape[0]
+        batch_size = output_ids.shape[0]
         block_size = self._dflash_block_size
         context_len = self._dflash_context_len
         stop_token_id = self._dflash_stop_token_id
@@ -498,7 +487,9 @@ class DFlashMixin:
 
         # The draft always sees positions [0, context_len + block_size) — it has no cache.
         draft_position_ids = (
-            torch.arange(0, context_len + block_size, device=device).unsqueeze(0).expand(bsz, -1)
+            torch.arange(0, context_len + block_size, device=device)
+            .unsqueeze(0)
+            .expand(batch_size, -1)
         )
 
         start = num_input_tokens  # First known token is at output_ids[:, num_input_tokens]
@@ -542,7 +533,6 @@ class DFlashMixin:
             hit_stop = False
             stop_position = None
             tokens_to_advance = acceptance_length + 1
-            period_token_id = 13  # "." token triggers stop heuristic
 
             accepted_tokens = output_ids[0, start : start + acceptance_length + 2]
             is_stop = accepted_tokens == stop_token_id
@@ -552,7 +542,7 @@ class DFlashMixin:
                 tokens_to_advance = stop_position
                 if stop_position < acceptance_length + 1:
                     output_ids[:, start + stop_position + 1 :] = self._dflash_mask_token_id
-            elif posterior[0, acceptance_length].item() == period_token_id:
+            elif posterior[0, acceptance_length].item() == self._dflash_period_token_id:
                 hit_stop = True
                 stop_position = acceptance_length + 1
                 # The period ends the CoT without an explicit <cot_end>; write one so
@@ -572,7 +562,8 @@ class DFlashMixin:
             if acceptance_length < block_size - 1:
                 self._crop_static_cache(current_seq_len)
 
-            context_len = target_hidden.shape[1]
+            # Slide the draft's context window over the newly accepted hidden states
+            # (cloned to detach from the verify graph's output buffer).
             n_accepted = acceptance_length + 1
             accepted_hidden = verify_context[:, :n_accepted, :].clone()
             if n_accepted > context_len:
@@ -650,7 +641,7 @@ class DFlashMixin:
         first_token = sample_tokens(first_logits, self._dflash_traj_mask, temperature, top_p)
         dflash_output_ids[:, num_input_tokens : num_input_tokens + 1] = first_token
 
-        dflash_output_ids, cur_seq_len = self._dflash_decode_loop(
+        dflash_output_ids, current_seq_len = self._dflash_decode_loop(
             output_ids=dflash_output_ids,
             num_input_tokens=num_input_tokens,
             target_hidden=target_hidden,
@@ -661,15 +652,12 @@ class DFlashMixin:
 
         # Feed the trajectory-start token through the target so its KV is cached
         # before the action expert runs.
-        traj_token = torch.tensor([[self.traj_start_token_id]], device=device)
-        traj_cache_position = torch.tensor([cur_seq_len], device=device, dtype=torch.long)
-        self._dflash_traj_forward(traj_token, self._cached_position_ids, traj_cache_position)
+        traj_start_token = torch.tensor([[self.traj_start_token_id]], device=device)
+        traj_cache_position = torch.tensor([current_seq_len], device=device, dtype=torch.long)
+        self._dflash_traj_forward(traj_start_token, self._cached_position_ids, traj_cache_position)
 
         generated_tokens = dflash_output_ids[:, num_input_tokens:]
-        return torch.cat([input_ids, generated_tokens, traj_token], dim=-1)
+        return torch.cat([input_ids, generated_tokens, traj_start_token], dim=-1)
 
 
-__all__ = [
-    "DFlashMixin",
-    "setup_dflash_for_model",
-]
+__all__ = ["DFlashMixin"]

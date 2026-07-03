@@ -1,11 +1,11 @@
 """ParoQuant W4A8 (INT4 weight + INT8 activation) quantization for inference.
 
-Self-contained: the rotation + quantized linear modules and
-``apply_paro_quantization``, which swaps a model's linears for the Marlin W4A8 path
+Self-contained: the rotation + quantized linear modules and ``ParoQuantMixin``,
+whose ``setup_paroquant`` swaps the model's linears for the Marlin W4A8 path
 and fills them from a pre-quantized checkpoint. The end-to-end orchestration lives
 in :func:`flashdrive.load_flashdrive_model`. Built on the external ``paroquant``
-package's rotation CUDA kernel (``torch.ops.rotation.rotate``, registered by importing
-``paroquant.kernels.cuda``) and vLLM's Marlin kernels.
+package's rotation CUDA kernel (``torch.ops.rotation.rotate``, imported lazily at
+setup since it JIT-builds) and vLLM's Marlin kernels.
 
 The checkpoint-production / export path (quantization, AWQ -> Marlin conversion,
 saving) is not part of inference and has been removed.
@@ -16,7 +16,6 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-import paroquant.kernels.cuda  # noqa: F401 - registers torch.ops.rotation.rotate
 import torch
 import torch.nn as nn
 
@@ -161,43 +160,50 @@ def _iter_linears(module):
         yield from _iter_linears(child)
 
 
-def apply_paro_quantization(model, checkpoint_path: str) -> None:
-    """Quantize the VLM language model from a pre-quantized PARO checkpoint.
+class ParoQuantMixin:
+    """FlashDrive W4A8 quantization behaviour (checkpoint-backed module surgery)."""
 
-    Swaps every language-model linear for the rotation + Marlin W4A8 path, then
-    fills the buffers from ``checkpoint_path`` (a local dir or hub repo). The model
-    is expected to be already prepared by the caller (FlashDrive-applied and
-    patched); the action expert stays in unquantized bf16 by design.
-    """
-    from safetensors.torch import load_file
+    def setup_paroquant(self, checkpoint_path: str) -> None:
+        """Quantize the VLM language model from a pre-quantized PARO checkpoint.
 
-    for layer in model.vlm.model.language_model.layers:
-        for parent, name, linear in list(_iter_linears(layer)):
-            quantized = RotateLinearInt4(linear.in_features, linear.out_features)
-            setattr(parent, name, BF16RotateLinearWrapper(quantized))
+        Swaps every language-model linear for the rotation + Marlin W4A8 path, then
+        fills the buffers from ``checkpoint_path`` (a local dir or hub repo). The
+        action expert stays in unquantized bf16 by design.
+        """
+        # Deferred: importing paroquant JIT-builds its CUDA kernel (needs nvcc);
+        # it registers torch.ops.rotation.rotate, which Rotation.forward uses.
+        import paroquant.kernels.cuda  # noqa: F401
+        from safetensors.torch import load_file
 
-    save_dir = Path(checkpoint_path)
-    if not save_dir.is_dir():
-        from huggingface_hub import snapshot_download
+        for layer in self.vlm.model.language_model.layers:
+            for parent, name, linear in list(_iter_linears(layer)):
+                quantized = RotateLinearInt4(linear.in_features, linear.out_features)
+                setattr(parent, name, BF16RotateLinearWrapper(quantized))
 
-        save_dir = Path(snapshot_download(checkpoint_path))
-    safetensor_files = sorted(save_dir.glob("model*.safetensors"))
-    if not safetensor_files:
-        raise FileNotFoundError(f"No model*.safetensors shards found in {save_dir}.")
-    sd = {}
-    for f in safetensor_files:
-        sd.update(load_file(str(f), device="cpu"))
+        save_dir = Path(checkpoint_path)
+        if not save_dir.is_dir():
+            from huggingface_hub import snapshot_download
 
-    missing, unexpected = model.load_state_dict(sd, strict=False)
-    if missing:
-        quant_missing = [k for k in missing if "qlinear" in k or "rotation" in k]
-        if quant_missing:
-            logger.warning(f"Missing quantization keys ({len(quant_missing)}): {quant_missing[:5]}")
-        else:
-            logger.info(f"Missing keys ({len(missing)}, all non-quant — OK)")
-    if unexpected:
-        logger.warning(f"Unexpected keys ({len(unexpected)}): {unexpected[:5]}")
-    del sd
+            save_dir = Path(snapshot_download(checkpoint_path))
+        safetensor_files = sorted(save_dir.glob("model*.safetensors"))
+        if not safetensor_files:
+            raise FileNotFoundError(f"No model*.safetensors shards found in {save_dir}.")
+        sd = {}
+        for f in safetensor_files:
+            sd.update(load_file(str(f), device="cpu"))
+
+        missing, unexpected = self.load_state_dict(sd, strict=False)
+        if missing:
+            quant_missing = [k for k in missing if "qlinear" in k or "rotation" in k]
+            if quant_missing:
+                logger.warning(
+                    f"Missing quantization keys ({len(quant_missing)}): {quant_missing[:5]}"
+                )
+            else:
+                logger.info(f"Missing keys ({len(missing)}, all non-quant — OK)")
+        if unexpected:
+            logger.warning(f"Unexpected keys ({len(unexpected)}): {unexpected[:5]}")
+        del sd
 
 
-__all__ = ["apply_paro_quantization"]
+__all__ = ["ParoQuantMixin"]

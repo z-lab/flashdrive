@@ -9,6 +9,8 @@ module:
 * :class:`flashdrive._base.FlashDriveBaseMixin` — shared scaffold
 * :class:`flashdrive.streaming.StreamingMixin` — streaming
 * :class:`flashdrive.dflash.DFlashMixin` — speculative decoding
+* :class:`flashdrive.quantization.ParoQuantMixin` — W4A8 quantization
+* :class:`flashdrive._patches.ExpertFusionMixin` — expert projection fusion
 """
 
 from typing import NamedTuple
@@ -19,18 +21,20 @@ from alpamayo_r1.models.alpamayo_r1 import AlpamayoR1
 from transformers import PretrainedConfig
 
 from flashdrive._base import FlashDriveBaseMixin
-from flashdrive._patches import fuse_expert_projections, patch_for_torch_compile
-from flashdrive.dflash import DFlashMixin, setup_dflash_for_model
-from flashdrive.diffusion import apply_diffusion_cache_patch
+from flashdrive._patches import ExpertFusionMixin
+from flashdrive.dflash import DFlashMixin
+from flashdrive.quantization import ParoQuantMixin
 from flashdrive.streaming import StreamingMixin
 
 
-class FlashDriveMixin(FlashDriveBaseMixin, StreamingMixin, DFlashMixin):
+class FlashDriveMixin(
+    FlashDriveBaseMixin, StreamingMixin, DFlashMixin, ParoQuantMixin, ExpertFusionMixin
+):
     """All FlashDrive feature patches composed into a single mixin.
 
-    Method names are disjoint across the three feature mixins, so the
-    composition order only affects ``__init__``-style helpers, all of which
-    live on :class:`FlashDriveBaseMixin`.
+    Method names are disjoint across the feature mixins, so the composition
+    order only affects ``__init__``-style helpers, all of which live on
+    :class:`FlashDriveBaseMixin`.
     """
 
 
@@ -81,29 +85,20 @@ def load_flashdrive_model(base_model_path: str, device: str = "cuda"):
     modules, quantizes the language model (W4A8), fuses the action expert's
     projections, and attaches the DFlash draft model.
     """
-    # Deferred: importing flashdrive.quantization JIT-builds the paroquant CUDA
-    # kernel (needs nvcc), so `import flashdrive` stays lightweight without it.
-    from flashdrive.quantization import apply_paro_quantization
-
     model_cls = resolve_model_class(base_model_path)
     traits = _BACKBONE_TRAITS[model_cls]
 
     model = model_cls.from_pretrained(base_model_path, dtype=torch.bfloat16)
     model.__class__ = type(f"FlashDrive{model_cls.__name__}", (FlashDriveMixin, model_cls), {})
-    model._init_flashdrive_state(extended_vision_ranges=traits.extended_vision_ranges)
-    # The streaming rollout requires the patched Qwen3-VL forwards (streaming RoPE,
-    # streaming_attention_mask), so patching precedes everything else.
-    patch_for_torch_compile(model)
-    # Add euler_with_cache support to the model's diffusion (for action caching).
-    apply_diffusion_cache_patch(type(model.diffusion))
-    if traits.force_sdpa:  # see _BackboneTraits.force_sdpa for the why
-        model.vlm.model.language_model.config._attn_implementation = "sdpa"
-
-    apply_paro_quantization(model, f"{base_model_path}-PARO")
+    model._init_flashdrive(
+        extended_vision_ranges=traits.extended_vision_ranges,
+        force_sdpa=traits.force_sdpa,
+    )
+    model.setup_paroquant(f"{base_model_path}-PARO")
     model = model.to(device).eval()
 
-    fuse_expert_projections(model)
-    setup_dflash_for_model(model, f"{base_model_path}-DFlash")
+    model.setup_expert_fusion()
+    model.setup_dflash(f"{base_model_path}-DFlash")
     return model
 
 

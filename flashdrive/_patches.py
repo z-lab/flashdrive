@@ -2,7 +2,7 @@
 
 Drop-in replacements for the vision/text modules applied by
 ``patch_for_torch_compile``, the ``StaticCache`` shared by every FlashDrive rollout,
-and ``fuse_expert_projections``, which fuses the action expert's q/k/v and gate/up
+and ``ExpertFusionMixin``, whose ``setup_expert_fusion`` fuses the action expert's q/k/v and gate/up
 projections. A torch 2.9 Conv3D -> Linear patch-embed fix is applied globally at
 import time (see the bottom of the module).
 """
@@ -240,7 +240,7 @@ class Qwen3VLTextAttention(qwen3vl.Qwen3VLTextAttention):
     (padded) position table, which is what lets the streaming KV shift work.
     """
 
-    # Class default; fuse_expert_projections sets the instance attribute to True.
+    # Class default; setup_expert_fusion sets the instance attribute to True.
     fuse_qkv = False
 
     def forward(
@@ -297,7 +297,7 @@ class Qwen3VLTextAttention(qwen3vl.Qwen3VLTextAttention):
 class Qwen3VLTextMLP(qwen3vl.Qwen3VLTextMLP):
     """Qwen3VL text MLP with optional fused gate/up projection."""
 
-    # Class default; fuse_expert_projections sets the instance attribute to True.
+    # Class default; setup_expert_fusion sets the instance attribute to True.
     fuse_gate_up = False
 
     def forward(self, x):
@@ -415,26 +415,29 @@ def patch_for_torch_compile(model: nn.Module) -> None:
             module.__class__ = patched
 
 
-def fuse_expert_projections(model):
-    """Fuse the action expert's q/k/v and gate/up projections for fewer GEMM launches.
+class ExpertFusionMixin:
+    """FlashDrive expert-fusion behaviour (fused q/k/v and gate/up projections)."""
 
-    In-place: each fused ``FusedLinear`` is built from the projections it replaces,
-    which are then deleted and the module's fuse flag flipped. Idempotent.
-    """
-    patch_for_torch_compile(model)  # ensure the fuse-aware forwards are in place
+    def setup_expert_fusion(self) -> None:
+        """Fuse the action expert's q/k/v and gate/up projections for fewer GEMM launches.
 
-    for layer in model.expert.layers:
-        attn = layer.self_attn
-        if not attn.fuse_qkv:
-            attn.qkv_proj = FusedLinear(attn.q_proj, attn.k_proj, attn.v_proj)
-            del attn.q_proj, attn.k_proj, attn.v_proj
-            attn.fuse_qkv = True
+        In-place: each fused ``FusedLinear`` is built from the projections it replaces,
+        which are then deleted and the module's fuse flag flipped. Idempotent.
+        """
+        patch_for_torch_compile(self)  # ensure the fuse-aware forwards are in place
 
-        mlp = layer.mlp
-        if not mlp.fuse_gate_up:
-            mlp.gate_up_proj = FusedLinear(mlp.gate_proj, mlp.up_proj)
-            del mlp.gate_proj, mlp.up_proj
-            mlp.fuse_gate_up = True
+        for layer in self.expert.layers:
+            attn = layer.self_attn
+            if not attn.fuse_qkv:
+                attn.qkv_proj = FusedLinear(attn.q_proj, attn.k_proj, attn.v_proj)
+                del attn.q_proj, attn.k_proj, attn.v_proj
+                attn.fuse_qkv = True
+
+            mlp = layer.mlp
+            if not mlp.fuse_gate_up:
+                mlp.gate_up_proj = FusedLinear(mlp.gate_proj, mlp.up_proj)
+                del mlp.gate_proj, mlp.up_proj
+                mlp.fuse_gate_up = True
 
 
 # Apply at import time: replace Conv3d-based patch_embed with Linear version globally.
