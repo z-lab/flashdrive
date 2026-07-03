@@ -55,8 +55,8 @@ DIFFUSION_STEPS = 8
 CACHE_STEPS = [3, 4, 5, 6]
 
 
-class Version(NamedTuple):
-    """Resolved handles for one Alpamayo release, built by :func:`load_version`."""
+class Release(NamedTuple):
+    """Resolved handles for one Alpamayo release, built by :func:`load_release`."""
 
     cfg: dict
     helper: Any  # the release's ``helper`` module
@@ -82,7 +82,7 @@ def _detect_version(model_path: str) -> str:
     return matches[0]
 
 
-def load_version(model_path: str) -> Version:
+def load_release(model_path: str) -> Release:
     """Import the Alpamayo package matching ``model_path`` and return its handles."""
     cfg = VERSIONS[_detect_version(model_path)]
     pkg = cfg["package"]
@@ -91,10 +91,10 @@ def load_version(model_path: str) -> Version:
         f"{pkg}.load_physical_aiavdataset"
     ).load_physical_aiavdataset
     model_cls = getattr(importlib.import_module(cfg["model_module"]), cfg["model_cls"])
-    return Version(cfg, helper, load_dataset, model_cls)
+    return Release(cfg, helper, load_dataset, model_cls)
 
 
-def create_inputs(version: Version, args, processor):
+def create_inputs(release: Release, args, processor):
     """Build per-window model inputs.
 
     Optimized (streaming) runs keep window 0 as the full 16-frame prefill and convert
@@ -111,14 +111,14 @@ def create_inputs(version: Version, args, processor):
     inputs_list = []
     for window_idx in range(args.num_steps):
         t0 = args.t0_us + window_idx * args.time_step_us
-        data = version.load_dataset(args.clip_id, t0_us=t0, num_frames=4, avdi=avdi)
+        data = release.load_dataset(args.clip_id, t0_us=t0, num_frames=4, avdi=avdi)
         frames = data["image_frames"].flatten(0, 1)  # (4, 4, C, H, W) -> (16, C, H, W)
 
         # Some releases condition the prompt on camera indices; others do not.
-        if version.cfg["camera_conditioned"]:
-            messages = version.helper.create_message(frames, camera_indices=data["camera_indices"])
+        if release.cfg["camera_conditioned"]:
+            messages = release.helper.create_message(frames, camera_indices=data["camera_indices"])
         else:
-            messages = version.helper.create_message(frames)
+            messages = release.helper.create_message(frames)
 
         inputs = processor.apply_chat_template(
             messages,
@@ -151,9 +151,9 @@ def calc_min_ade(gt_future_xyz, pred_xyz):
 
 
 @torch.inference_mode()
-def run_inference(version: Version, args, model, model_inputs, log=True):
+def run_inference(release: Release, args, model, model_inputs, log=True):
     """Run one rollout (stock baseline or optimized FlashDrive); return its minADE."""
-    data = version.helper.to_device(model_inputs, "cuda")
+    data = release.helper.to_device(model_inputs, "cuda")
     with torch.autocast("cuda", dtype=torch.bfloat16):
         if _is_optimized(args.model_path):
             pred_xyz, _, extra = model.sample_trajectories_from_flashdrive(
@@ -183,20 +183,20 @@ def run_inference(version: Version, args, model, model_inputs, log=True):
     return float(min_ade)
 
 
-def run(version: Version, args, model, processor):
+def run(release: Release, args, model, processor):
     logger.info("Loading inputs...")
-    all_inputs = create_inputs(version, args, processor)
+    all_inputs = create_inputs(release, args, processor)
 
     logger.info("Warmup")
     for model_inputs in all_inputs[: args.warmup_steps]:
-        run_inference(version, args, model, model_inputs, log=False)
+        run_inference(release, args, model, model_inputs, log=False)
     logger.info("Warmup completed")
 
     min_ades, latencies = [], []
     for step, model_inputs in enumerate(all_inputs[args.warmup_steps :], args.warmup_steps + 1):
         torch.cuda.synchronize()
         t0 = time.perf_counter()
-        min_ades.append(run_inference(version, args, model, model_inputs))
+        min_ades.append(run_inference(release, args, model, model_inputs))
         torch.cuda.synchronize()
         latencies.append((time.perf_counter() - t0) * 1000.0)
         logger.info(f"Step {step}/{len(all_inputs)} completed | Latency: {latencies[-1]:.1f} ms")
@@ -208,7 +208,7 @@ def run(version: Version, args, model, processor):
     )
 
 
-def build_model(version: Version, args):
+def build_model(release: Release, args):
     """Construct the model: the full optimized FlashDrive stack or a stock baseline."""
     if _is_optimized(args.model_path):
         # W4A8 (PARO) + FlashDrive patches + expert fusion + DFlash drafting, in one call.
@@ -216,11 +216,11 @@ def build_model(version: Version, args):
             base_model_path=args.model_path,
             paro_path=f"{args.model_path}-PARO",
             dflash_path=f"{args.model_path}-DFlash",
-            model_cls=version.model_cls,
+            model_cls=release.model_cls,
             device=args.device,
         )
 
-    model = version.model_cls.from_pretrained(args.model_path, dtype=torch.bfloat16)
+    model = release.model_cls.from_pretrained(args.model_path, dtype=torch.bfloat16)
     return model.to(args.device).eval()
 
 
@@ -247,10 +247,10 @@ def main():
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
 
-    version = load_version(args.model_path)
-    model = build_model(version, args)
-    processor = version.helper.get_processor(model.tokenizer)
-    run(version, args, model, processor)
+    release = load_release(args.model_path)
+    model = build_model(release, args)
+    processor = release.helper.get_processor(model.tokenizer)
+    run(release, args, model, processor)
 
 
 if __name__ == "__main__":
