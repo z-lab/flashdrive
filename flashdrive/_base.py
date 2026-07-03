@@ -7,7 +7,7 @@ the StaticCache setup, the shared action-sampling tail, and the public
 optimized (streaming + DFlash); the streaming- and dflash-specific behaviour it
 calls into lives in :mod:`flashdrive.streaming` and :mod:`flashdrive.dflash`,
 both mixed onto the model together with this class by
-:func:`flashdrive.apply_flashdrive`.
+:func:`flashdrive.load_flashdrive_model`.
 """
 
 import logging

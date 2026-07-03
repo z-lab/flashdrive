@@ -5,7 +5,7 @@ integration method. FlashDrive's adaptive action caching reuses the predicted
 velocity on configured ``cache_steps`` to skip expert forwards, which needs an
 ``"euler_with_cache"`` integration method. Rather than fork the model, we add
 that method to the model's ``FlowMatching`` class at runtime (applied from
-:func:`flashdrive.apply_flashdrive`).
+:func:`flashdrive.load_flashdrive_model`).
 """
 
 import functools

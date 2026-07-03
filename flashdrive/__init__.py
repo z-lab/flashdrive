@@ -2,8 +2,9 @@
 
 FlashDrive is applied as a runtime patch: the original Alpamayo model classes
 (:class:`AlpamayoR1`, :class:`Alpamayo1_5`) are left untouched, and
-:func:`apply_flashdrive` synthesizes a subclass that mixes the feature patches
-ahead of the original class in the MRO. Each feature lives in its own module:
+:func:`load_flashdrive_model` synthesizes a subclass that mixes the feature
+patches ahead of the original class in the MRO. Each feature lives in its own
+module:
 
 * :class:`flashdrive._base.FlashDriveBaseMixin` — shared scaffold
 * :class:`flashdrive.streaming.StreamingMixin` — streaming
@@ -59,43 +60,6 @@ _BACKBONE_TRAITS = {
 }
 
 
-def apply_flashdrive(model):
-    """Apply FlashDrive optimizations to any ReasoningVLA model.
-
-    Usage:
-        model = AlpamayoR1.from_pretrained(...)
-        model = apply_flashdrive(model)
-        model.sample_trajectories_streaming(data)
-    """
-    for model_cls, traits in _BACKBONE_TRAITS.items():
-        if isinstance(model, model_cls):
-            break
-    else:
-        raise ValueError(f"Unsupported model: {model.__class__.__name__}")
-
-    original_cls = model.__class__
-    patched_cls = type(
-        f"FlashDrive{original_cls.__name__}",
-        (FlashDriveMixin, original_cls),
-        {},
-    )
-    model.__class__ = patched_cls
-    model._init_flashdrive_state(extended_vision_ranges=traits.extended_vision_ranges)
-    # The streaming rollout requires the patched Qwen3-VL forwards (streaming RoPE,
-    # streaming_attention_mask), so patching is part of applying FlashDrive.
-    patch_for_torch_compile(model)
-    # Add euler_with_cache support to the model's diffusion (for action caching).
-    if getattr(model, "diffusion", None) is not None:
-        apply_diffusion_cache_patch(type(model.diffusion))
-
-    if traits.force_sdpa:  # see _BackboneTraits.force_sdpa for the why
-        try:
-            model.vlm.model.language_model.config._attn_implementation = "sdpa"
-        except AttributeError:
-            pass
-    return model
-
-
 def load_flashdrive_model(
     base_model_path: str,
     *,
@@ -105,17 +69,42 @@ def load_flashdrive_model(
 ):
     """Load the fully-optimized FlashDrive model in one call.
 
-    Builds the streaming FlashDrive stack on ``base_model_path``, swaps in the W4A8
-    Marlin modules and loads the PARO weights, fuses the action expert's projections,
-    and attaches the DFlash draft model. The quantized and draft checkpoints are
-    derived from the base by suffix (``-PARO`` / ``-DFlash``).
+    Mixes the FlashDrive rollout onto the model loaded from ``base_model_path``,
+    patches the backbone modules, swaps in the W4A8 Marlin modules and loads the
+    PARO weights, fuses the action expert's projections, and attaches the DFlash
+    draft model. The quantized and draft checkpoints are derived from the base by
+    suffix (``-PARO`` / ``-DFlash``).
     """
     # Deferred: importing flashdrive.quantization JIT-builds the paroquant CUDA
     # kernel (needs nvcc), so `import flashdrive` stays lightweight without it.
     from flashdrive.quantization import build_marlin_modules, load_marlin_state_dict
 
     model = model_cls.from_pretrained(base_model_path, dtype=dtype)
-    model = apply_flashdrive(model)
+
+    for base_cls, traits in _BACKBONE_TRAITS.items():
+        if isinstance(model, base_cls):
+            break
+    else:
+        raise ValueError(f"Unsupported model: {model.__class__.__name__}")
+
+    model.__class__ = type(
+        f"FlashDrive{model.__class__.__name__}",
+        (FlashDriveMixin, model.__class__),
+        {},
+    )
+    model._init_flashdrive_state(extended_vision_ranges=traits.extended_vision_ranges)
+    # The streaming rollout requires the patched Qwen3-VL forwards (streaming RoPE,
+    # streaming_attention_mask), so patching precedes everything else.
+    patch_for_torch_compile(model)
+    # Add euler_with_cache support to the model's diffusion (for action caching).
+    if getattr(model, "diffusion", None) is not None:
+        apply_diffusion_cache_patch(type(model.diffusion))
+    if traits.force_sdpa:  # see _BackboneTraits.force_sdpa for the why
+        try:
+            model.vlm.model.language_model.config._attn_implementation = "sdpa"
+        except AttributeError:
+            pass
+
     build_marlin_modules(model)
     load_marlin_state_dict(model, f"{base_model_path}-PARO")
     model = model.to(device).eval()
@@ -125,4 +114,4 @@ def load_flashdrive_model(
     return model
 
 
-__all__ = ["apply_flashdrive", "FlashDriveMixin", "load_flashdrive_model"]
+__all__ = ["load_flashdrive_model"]
