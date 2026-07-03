@@ -555,6 +555,11 @@ class DFlashMixin:
             elif posterior[0, acceptance_length].item() == period_token_id:
                 hit_stop = True
                 stop_position = acceptance_length + 1
+                # The period ends the CoT without an explicit <cot_end>; write one so
+                # the emitted sequence matches a natural stop. Without it, the CoC
+                # extraction (which requires a complete <cot_start>..<cot_end> span)
+                # returns an empty string even though the reasoning was generated.
+                output_ids[:, start + acceptance_length + 2] = stop_token_id
 
             start += tokens_to_advance
 
