@@ -36,7 +36,6 @@ class FlashDriveBaseMixin:
         self._past_key_values = None
         self._cached_position_ids = None
         self._cached_streaming_attention_mask = None
-        self._cached_rope_deltas = None
         self.vision_start_end_ids_ranges = None
         self.image_token_ids_ranges = None
         self.traj_and_text_ids_range = None
@@ -193,7 +192,6 @@ class FlashDriveBaseMixin:
 
     def _action(
         self,
-        num_action_tokens: int,
         total_samples: int,
         device: torch.device,
         position_ids: torch.Tensor,
@@ -201,6 +199,7 @@ class FlashDriveBaseMixin:
         cache_position: torch.Tensor,
         diffusion_kwargs: dict[str, Any] | None = None,
     ) -> torch.Tensor:
+        num_action_tokens = self.num_action_tokens
         # Noise is freshly sampled each call (not copied from an input), so it lives
         # outside _compiled_step's input buffers; the closure captures it once.
         if not hasattr(self, "_action_noise"):
@@ -288,7 +287,6 @@ class FlashDriveBaseMixin:
         cache_position = torch.arange(cur_pos, cur_pos + self.num_action_tokens, device=device)
 
         sampled_action = self._action(
-            num_action_tokens=self.num_action_tokens,
             total_samples=batch_size * num_samples,
             device=device,
             position_ids=action_position_ids,
@@ -329,7 +327,7 @@ class FlashDriveBaseMixin:
         num_traj_samples: int,
         num_traj_sets: int,
         diffusion_kwargs: dict[str, Any] | None,
-        **kwargs: Any,
+        return_extra: bool,
     ):
         """The fully-optimized FlashDrive rollout: streaming prefill + DFlash decode."""
         self._torch_compile = torch_compile
@@ -337,8 +335,6 @@ class FlashDriveBaseMixin:
             patch_for_torch_compile(self, mode="streaming")
             self._patched_for_compile = True
         self._ensure_dflash_refs()
-
-        return_extra = kwargs.get("return_extra", False)
 
         tokenized = data["tokenized_data"]
         input_ids = tokenized["input_ids"]
@@ -418,7 +414,7 @@ class FlashDriveBaseMixin:
         num_traj_sets: int = 1,
         diffusion_kwargs: dict[str, Any] | None = None,
         torch_compile: str = "max-autotune",
-        **kwargs: Any,
+        return_extra: bool = False,
     ):
         return self._rollout(
             data,
@@ -427,5 +423,5 @@ class FlashDriveBaseMixin:
             num_traj_samples=num_traj_samples,
             num_traj_sets=num_traj_sets,
             diffusion_kwargs=diffusion_kwargs,
-            **kwargs,
+            return_extra=return_extra,
         )

@@ -1,3 +1,11 @@
+"""Streaming-VLM patch for FlashDrive.
+
+`StreamingMixin` caches the KV of earlier frames across windows so each new window
+only prefills its latest frames. `create_streaming_attention_mask_sdpa` builds the
+block attention mask matching that cached layout, and `convert_to_streaming_window`
+converts a full 16-frame window to the 4-frame streaming form used by windows 1+.
+"""
+
 import torch
 
 
@@ -287,9 +295,7 @@ class StreamingMixin:
         image_embeds, deepstack_image_embeds = self.vlm.model.visual(
             pixel_values, grid_thw=image_grid_thw
         )
-        position_ids, rope_deltas = self.vlm.model.get_rope_index(
-            input_ids, image_grid_thw, None, None
-        )
+        position_ids, _ = self.vlm.model.get_rope_index(input_ids, image_grid_thw, None, None)
 
         inputs_embeds, image_mask = self._embed_tokens_with_images(input_ids, image_embeds)
 
@@ -305,7 +311,6 @@ class StreamingMixin:
         cache_position = self._create_cache_position().to(device)
 
         self._cached_position_ids = position_ids
-        self._cached_rope_deltas = rope_deltas
         self.vision_start_end_ids_ranges = vision_start_end_ids_ranges
         self.image_token_ids_ranges = image_token_ids_ranges
         self.traj_and_text_ids_range = traj_and_text_ids_range

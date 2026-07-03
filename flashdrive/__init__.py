@@ -94,6 +94,8 @@ def load_flashdrive_model(
     Marlin modules and loads the PARO weights from ``paro_path``, fuses the action
     expert's projections, and attaches the DFlash draft model from ``dflash_path``.
     """
+    # Deferred: importing flashdrive.quantization JIT-builds the paroquant CUDA
+    # kernel (needs nvcc), so `import flashdrive` stays lightweight without it.
     from flashdrive._patches import fuse_expert_projections, patch_for_torch_compile
     from flashdrive.dflash import setup_dflash_for_model
     from flashdrive.quantization import build_marlin_modules, load_marlin_state_dict

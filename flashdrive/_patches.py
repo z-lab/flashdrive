@@ -1,3 +1,12 @@
+"""torch.compile-oriented patches for the Qwen3-VL backbone.
+
+Drop-in replacements for the vision/text modules applied by
+``patch_for_torch_compile``, the ``StaticCache`` shared by every FlashDrive rollout,
+and ``fuse_expert_projections``, which fuses the action expert's q/k/v and gate/up
+projections. A torch 2.9 Conv3D -> Linear patch-embed fix is applied globally at
+import time (see the bottom of the module).
+"""
+
 import logging
 
 import torch

@@ -7,13 +7,14 @@ lives in :func:`flashdrive.load_flashdrive_model`. Built on the external ``paroq
 package's rotation CUDA kernel (``torch.ops.rotation.rotate``, registered by importing
 ``paroquant.kernels.cuda``) and vLLM's Marlin kernels.
 
-The checkpoint-production / export path (WQLinear -> AWQ -> Marlin conversion,
+The checkpoint-production / export path (quantization, AWQ -> Marlin conversion,
 saving) is not part of inference and has been removed.
 """
 
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import paroquant.kernels.cuda  # noqa: F401 - registers torch.ops.rotation.rotate
 import torch
@@ -41,95 +42,29 @@ def _marlin_linear_fn():
 
 
 class Rotation(nn.Module):
-    def __init__(
-        self,
-        dim,
-        krot=8,
-        group_size=128,
-        rotation_angles=None,
-        rotation_pairs=None,
-        channel_scales=None,
-    ):
-        super().__init__()
-        if krot != 8 or group_size != 128:
-            raise NotImplementedError()
-        assert dim % group_size == 0
+    """Scaled pairwise rotation applied to activations before the quantized linear.
 
-        KROT = krot
-        GROUP_SIZE = group_size
-        num_groups = dim // GROUP_SIZE
-        device = "cuda"
-
-        if rotation_angles is None:
-            rotation_angles = torch.zeros(KROT, dim // 2, device="cuda", dtype=torch.float16)
-
-        if rotation_pairs is None:
-            single_group_idx_ij = torch.randperm(GROUP_SIZE, dtype=torch.int, device=device)
-            one_krot_layer_idx_ij = single_group_idx_ij.repeat(num_groups)
-            rotation_pairs = one_krot_layer_idx_ij.unsqueeze(0).expand(KROT, -1)
-
-        if channel_scales is None:
-            channel_scales = torch.ones(1, dim, dtype=torch.half)
-
-        self.register_buffer("theta", rotation_angles.clone().contiguous())
-        self.register_buffer("pairs", rotation_pairs.clone().short().contiguous())
-        self.register_buffer("channel_scales", channel_scales.clone().contiguous())
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        output = torch.ops.rotation.rotate(x, self.pairs, self.theta, self.channel_scales, 128)
-        return output
-
-
-class WQLinear(nn.Module):
-    """Transient placeholder used while building a quantized model.
-
-    ``RotateLinearInt4`` instantiates one of these, then ``build_marlin_modules``
-    reads its dimensions and swaps it for a ``MarlinW4A8Linear`` before any forward
-    pass or weight load — so it only needs to carry the linear's shape. (The original
-    AWQ-GEMM forward path lived here but is unreachable at inference.)
+    Buffers start at identity-ish defaults and are filled from the checkpoint.
     """
 
-    def __init__(self, w_bit, group_size, in_features, out_features):
+    def __init__(self, dim: int, krot: int = 8, group_size: int = 128):
         super().__init__()
-        if w_bit != 4:
-            raise NotImplementedError("Only 4-bit weights are supported.")
-        self.in_features = in_features
-        self.out_features = out_features
-        self.group_size = group_size if group_size != -1 else in_features
+        if krot != 8 or group_size != 128:
+            raise NotImplementedError
+        assert dim % group_size == 0
+        num_groups = dim // group_size
 
+        theta = torch.zeros(krot, dim // 2, dtype=torch.float16)
+        pairs = torch.randperm(group_size, dtype=torch.int).repeat(num_groups)
+        pairs = pairs.unsqueeze(0).expand(krot, -1)
+        channel_scales = torch.ones(1, dim, dtype=torch.float16)
 
-class RotateLinearInt4(nn.Module):
-    def __init__(self, in_feat, out_feat):
-        super().__init__()
-        self.in_features = in_feat
-        self.out_features = out_feat
-        # Rotation/qlinear buffers start at defaults and are filled from the checkpoint.
-        self.rotation = Rotation(in_feat)
-        self.qlinear = WQLinear(4, 128, self.in_features, self.out_features)
-
-    @torch.no_grad()
-    def forward(self, x):
-        x = self.rotation(x)
-        x = self.qlinear(x)
-        return x
-
-
-class BF16RotateLinearWrapper(nn.Module):
-    def __init__(self, rotate_linear: nn.Module):
-        super().__init__()
-        self.rotate_linear = rotate_linear
+        self.register_buffer("theta", theta.contiguous())
+        self.register_buffer("pairs", pairs.short().contiguous())
+        self.register_buffer("channel_scales", channel_scales.contiguous())
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        input_dtype = x.dtype
-        with torch.amp.autocast("cuda", enabled=False):
-            out = self.rotate_linear(x.to(torch.float16))
-        return out.to(input_dtype)
-
-    def __getattr__(self, name: str):
-        try:
-            return super().__getattr__(name)
-        except AttributeError:
-            return getattr(self.rotate_linear, name)
+        return torch.ops.rotation.rotate(x, self.pairs, self.theta, self.channel_scales, 128)
 
 
 class MarlinW4A8Linear(nn.Module):
@@ -204,6 +139,41 @@ class MarlinW4A8Linear(nn.Module):
         )
 
 
+class RotateLinearInt4(nn.Module):
+    """Rotation followed by the Marlin W4A8 linear; buffers filled from the checkpoint."""
+
+    def __init__(self, in_feat: int, out_feat: int):
+        super().__init__()
+        self.in_features = in_feat
+        self.out_features = out_feat
+        self.rotation = Rotation(in_feat)
+        self.qlinear = MarlinW4A8Linear(in_feat, out_feat)
+
+    @torch.no_grad()
+    def forward(self, x):
+        x = self.rotation(x)
+        x = self.qlinear(x)
+        return x
+
+
+class BF16RotateLinearWrapper(nn.Module):
+    def __init__(self, rotate_linear: nn.Module):
+        super().__init__()
+        self.rotate_linear = rotate_linear
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        input_dtype = x.dtype
+        with torch.amp.autocast("cuda", enabled=False):
+            out = self.rotate_linear(x.to(torch.float16))
+        return out.to(input_dtype)
+
+    def __getattr__(self, name: str):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(self.rotate_linear, name)
+
+
 def _iter_linears(module):
     for name, child in module.named_children():
         if isinstance(child, nn.Linear):
@@ -235,30 +205,20 @@ def replace_linears_with_rotate_linear(
 
 
 def build_marlin_modules(model) -> int:
-    """Replace the VLM language-model linears with RotateLinearInt4 + MarlinW4A8Linear.
+    """Replace the VLM language-model linears with the rotation + Marlin W4A8 path.
 
     Structure only (empty buffers) — the model is expected to be already prepared by
     the caller (e.g. flashdrive-applied and compile-patched), and weights are loaded
-    afterwards. The action expert stays in unquantized bf16 by design. Returns the
-    number of Marlin layers created.
+    afterwards via ``load_marlin_state_dict``. The action expert stays in unquantized
+    bf16 by design. Returns the number of quantized linears created.
     """
     replace_linears_with_rotate_linear(model)
-
-    n_marlin = 0
-    for _, mod in model.named_modules():
-        if isinstance(mod, RotateLinearInt4) and isinstance(mod.qlinear, WQLinear):
-            wq = mod.qlinear
-            mod.qlinear = MarlinW4A8Linear(wq.in_features, wq.out_features, wq.group_size)
-            n_marlin += 1
-
     _wrap_rotate_linears(model)
-    return n_marlin
+    return sum(isinstance(m, RotateLinearInt4) for m in model.modules())
 
 
 def load_marlin_state_dict(model, save_path: str) -> None:
     """Fill a Marlin-structured model with weights from a saved checkpoint dir/repo."""
-    from pathlib import Path
-
     save_dir = Path(save_path)
     if not save_dir.is_dir():
         from huggingface_hub import snapshot_download
