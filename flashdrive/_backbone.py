@@ -33,8 +33,8 @@ class StaticLayer(cache_utils.StaticLayer):
     Everything cudagraph-related (allocation, ``mark_static_address``, mask sizes,
     sequence-length accounting) is inherited. FlashDrive adds what its rollout
     needs: the cache is allocated for the full multi-sample decode batch even when
-    the batch-1 prefill initializes it, ``expand_batch`` fans the prompt KV out to
-    every sample, and ``crop`` invalidates slots behind rejected speculative tokens.
+    the batch-1 prefill initializes it, and ``expand_batch`` fans the prompt KV out
+    to every sample.
     """
 
     def __init__(self, max_cache_len: int, max_batch_size: int = 1) -> None:
@@ -79,13 +79,6 @@ class StaticLayer(cache_utils.StaticLayer):
             self.keys[1:].copy_(self.keys[:1].expand(self.max_batch_size - 1, -1, -1, -1))
             self.values[1:].copy_(self.values[:1].expand(self.max_batch_size - 1, -1, -1, -1))
 
-    def crop(self, valid_length: int) -> None:
-        """Logically truncate to ``valid_length`` by zeroing every later slot
-        (``get_seq_length`` counts nonzero rows, so zeroed = absent)."""
-        if self.is_initialized:
-            self.keys[:, :, valid_length:, :].zero_()
-            self.values[:, :, valid_length:, :].zero_()
-
 
 class StaticCache(cache_utils.Cache):
     """Pre-allocated fixed-size KV cache: one :class:`StaticLayer` per decoder layer."""
@@ -105,12 +98,6 @@ class StaticCache(cache_utils.Cache):
         """Copy batch 0's KV to all batch slots. Call before multi-sample decode."""
         for layer in self.layers:
             layer.expand_batch()
-
-    def crop(self, valid_length: int) -> None:
-        """Logically truncate every layer to ``valid_length`` (rejected speculative
-        tokens leave KV entries behind; cropping invalidates them)."""
-        for layer in self.layers:
-            layer.crop(valid_length)
 
 
 _PATCHED_CLASSES: dict[type, type] = {}

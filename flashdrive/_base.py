@@ -278,7 +278,8 @@ class FlashDriveBaseMixin:
         extra when ``return_extra``). The first call also fixes the stream's shape
         budget — ``max_new_tokens`` and ``num_traj_samples * num_traj_sets`` size the
         static KV cache and the compiled cudagraph shapes, so later windows must not
-        exceed them.
+        exceed them; ``temperature`` / ``top_p`` are likewise bound into the decode
+        graph by the first decoded window.
         """
         tokenized = data["tokenized_data"]
         input_ids = tokenized["input_ids"]
@@ -291,7 +292,6 @@ class FlashDriveBaseMixin:
         batch_size, num_traj_groups, _, _ = ego_history_xyz.shape
         num_samples = num_traj_samples * num_traj_sets
         assert num_traj_groups == 1, "Only one trajectory group is supported."
-        device = input_ids.device
 
         input_ids = self.fuse_traj_tokens(
             input_ids, {"ego_history_xyz": ego_history_xyz, "ego_history_rot": ego_history_rot}
@@ -319,7 +319,7 @@ class FlashDriveBaseMixin:
         # ---- streaming prefill inputs (drop everything before the first frame) ----
         first_vision_start = torch.where(input_ids == self.vision_start_token_id)[1][0].item()
         input_ids = input_ids[:, first_vision_start:]
-        cache_position = self._create_cache_position().to(device)
+        cache_position = self.streaming_cache_position
         window_seq_length = input_ids.shape[1]
         image_embeds, deepstack_image_embeds = self._encode(pixel_values, image_grid_thw)
         inputs_embeds, image_mask = self._embed_tokens_with_images(input_ids, image_embeds)

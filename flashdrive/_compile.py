@@ -3,7 +3,7 @@
 `TorchCompileMixin` is infrastructure, not a feature: its setup takes a mode,
 not a checkpoint. It owns the buffer-backed compiled-primitive driver that every
 hot-path forward runs through (``_encode`` / ``_action`` on the base, the DFlash
-prefill / text-forward / draft steps). Compilation is lazy — one cudagraph per
+prefill / block-step / text-forward steps). Compilation is lazy — one cudagraph per
 primitive and input shape — under the mode fixed at load time by
 :meth:`TorchCompileMixin.setup_torch_compile`.
 """

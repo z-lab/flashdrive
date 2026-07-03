@@ -54,8 +54,8 @@ class FlashDriveMixin(
     Isolation: mixins never call each other or touch each other's private
     state — the driver mediates. Shared state has one writer: the base owns
     ``_past_key_values``, ``prefill_seq_length``, ``max_cache_len``, and the
-    prompt token ids; streaming publishes ``streaming_position_ids``; dflash
-    publishes ``dflash_block_size``.
+    prompt token ids; streaming publishes ``streaming_position_ids`` and
+    ``streaming_cache_position``; dflash publishes ``dflash_block_size``.
     """
 
 

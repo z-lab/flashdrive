@@ -1,7 +1,7 @@
 """DFlash speculative-decoding patch for FlashDrive.
 
 `DFlashMixin` isolates draft-model speculative decoding: draft model setup, the
-compiled prefill/text-forward/draft primitives, the speculative decode loop,
+compiled prefill/block-step/text-forward primitives, the speculative decode loop,
 and the `_dflash_generate` phase that `sample_trajectories_streaming`
 dispatches to. This module also defines the small Qwen3-based draft network
 (`DFlashDraftModel`). Streaming-specific inputs (position table, attention
@@ -389,31 +389,104 @@ class DFlashMixin:
             make_fn,
         )
 
-    def _dflash_draft(
+    def _dflash_block_step(
         self,
         block_output_ids: torch.Tensor,
-        target_context: torch.Tensor,
+        target_hidden: torch.Tensor,
         position_ids: torch.Tensor,
-    ) -> torch.Tensor:
-        def make_fn(b: dict[str, Any]) -> Callable[[], torch.Tensor]:
-            def draft_fn() -> torch.Tensor:
+        cache_position: torch.Tensor,
+        temperature: float,
+        top_p: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """One speculative round in a single graph: draft, propose, verify, sample,
+        decide.
+
+        Returns ``(block, posterior, context, stats)``: the verified token block
+        (previous token + greedy draft proposals), the posterior samples, the
+        draft context hidden states, and ``stats`` packing ``[acceptance_length,
+        first_stop_position_or_-1, period_hit]`` — so the decode loop pays one
+        graph replay and one device sync per round. ``temperature`` / ``top_p``
+        are bound into the graph on first use (fixed per stream, like every
+        compiled-shape parameter).
+
+        The draft proposes greedily: emitted tokens are always the (sampled)
+        posterior's — accepted positions are where draft == posterior and the
+        bonus token is the posterior — so the draft's decoding only affects the
+        acceptance rate, and greedy maximises it.
+        """
+
+        def make_fn(
+            b: dict[str, Any],
+        ) -> Callable[[], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+            def block_step_fn() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                # Draft + greedy proposals.
                 noise = self.vlm.model.language_model.embed_tokens(b["block_ids"])
+                draft_positions = (
+                    torch.arange(
+                        self._dflash_context_len + self.dflash_block_size, device=noise.device
+                    )
+                    .unsqueeze(0)
+                    .expand(b["block_ids"].shape[0], -1)
+                )
                 hidden = self._draft_model(
-                    target_hidden=b["target_context"],
+                    target_hidden=b["target_hidden"],
                     noise_embedding=noise,
-                    position_ids=b["position_ids"],
+                    position_ids=draft_positions,
                     is_causal=False,
                 )
-                return self.vlm.lm_head(hidden[:, 1:, :])
+                draft_logits = self.vlm.lm_head(hidden[:, 1:, :])
+                proposed = sample_tokens(draft_logits, self._dflash_traj_mask, 0.0)
+                # After a proposed <cot_end>, propose the trajectory-start token: if
+                # that stop is accepted, this verify has already written the traj
+                # token's KV (right token, position, and accepted-prefix context),
+                # so the separate one-token traj forward can be skipped.
+                follows_stop = nn.functional.pad(
+                    proposed[:, :-1] == self._dflash_stop_token_id, (1, 0)
+                )
+                proposed = torch.where(
+                    follows_stop, proposed.new_tensor(self.traj_start_token_id), proposed
+                )
+                block = torch.cat([b["block_ids"][:, :1], proposed], dim=1)
 
-            return draft_fn
+                # Verify through the target (writes KV at cache_position).
+                output = self.vlm.model.language_model(
+                    input_ids=block,
+                    position_ids=b["position_ids"],
+                    past_key_values=self._past_key_values,
+                    cache_position=b["cache_position"],
+                    use_cache=True,
+                )
+                verify_logits = self.vlm.lm_head(output.last_hidden_state)
+                context = torch.cat(output.hidden_states, dim=-1)
+                posterior = sample_tokens(verify_logits, self._dflash_traj_mask, temperature, top_p)
+
+                # Round decisions. The emitted tokens are block[0..acceptance] plus
+                # the bonus token at slot acceptance + 1. gather/scatter keep the
+                # data-dependent index as a tensor — plain indexing would read it
+                # to a Python scalar, a fullgraph break.
+                matches = block[:, 1:] == posterior[:, :-1]
+                acceptance = matches.cumprod(dim=1).sum(dim=1)[0]
+                slot = acceptance.unsqueeze(0)
+                bonus = posterior[0].gather(0, slot)
+                emission = torch.cat([block[0], bonus]).scatter(0, slot + 1, bonus)
+                slots = torch.arange(emission.shape[0], device=emission.device)
+                stop_hits = (emission == self._dflash_stop_token_id) & (slots <= acceptance + 1)
+                first_stop = torch.where(
+                    stop_hits.any(), stop_hits.int().argmax(), acceptance.new_tensor(-1)
+                )
+                period_hit = (bonus[0] == self._dflash_period_token_id).long()
+                stats = torch.stack([acceptance, first_stop, period_hit])
+                return block, posterior, context, stats
+
+            return block_step_fn
 
         return self._compiled_step(
-            "dflash_draft",
+            "dflash_block_step",
             {
                 "block_ids": block_output_ids,
-                "target_context": target_context,
+                "target_hidden": target_hidden,
                 "position_ids": position_ids,
+                "cache_position": cache_position,
             },
             make_fn,
         )
@@ -429,72 +502,50 @@ class DFlashMixin:
         max_new_tokens: int,
         temperature: float,
         top_p: float,
-    ) -> tuple[torch.Tensor, int]:
-        """Draft/verify blocks until ``<cot_end>``, a trailing period, or the budget."""
+    ) -> tuple[torch.Tensor, int, bool]:
+        """Draft/verify blocks until ``<cot_end>``, a trailing period, or the budget.
+
+        Also returns whether the final verify already cached the trajectory-start
+        token's KV (see ``_dflash_block_step``), so the caller can skip the
+        one-token traj forward.
+        """
         device = output_ids.device
-        batch_size = output_ids.shape[0]
         block_size = self.dflash_block_size
         context_len = self._dflash_context_len
         stop_token_id = self._dflash_stop_token_id
         max_length = num_input_tokens + max_new_tokens
 
-        # The draft always sees positions [0, context_len + block_size) — it has no cache.
-        draft_position_ids = (
-            torch.arange(0, context_len + block_size, device=device)
-            .unsqueeze(0)
-            .expand(batch_size, -1)
-        )
-
         start = num_input_tokens  # First known token is at output_ids[:, num_input_tokens]
         current_seq_len = num_input_tokens
+        traj_cached = False
         target_hidden = target_hidden.clone()  # Detach from CUDA graph output
 
         while start < max_length:
-            block_output_ids = output_ids[:, start : start + block_size].clone()
-
-            draft_logits = self._dflash_draft(
-                block_output_ids,
-                target_hidden,
-                draft_position_ids,
-            )
-
-            # The draft always proposes greedily: emitted tokens are always the
-            # (sampled) posterior's — accepted positions are where draft == posterior
-            # and the bonus token is the posterior — so the draft's decoding only
-            # affects the acceptance rate, and greedy maximises it.
-            block_output_ids[:, 1:] = sample_tokens(draft_logits, self._dflash_traj_mask, 0.0)
-
             verify_cache_position = torch.arange(
                 current_seq_len, current_seq_len + block_size, device=device
             )
-            verify_logits, verify_context = self._dflash_text_forward(
-                "dflash_verify",
-                block_output_ids,
+            block, posterior, verify_context, stats = self._dflash_block_step(
+                output_ids[:, start : start + block_size],
+                target_hidden,
                 position_ids,
                 verify_cache_position,
+                temperature,
+                top_p,
             )
+            acceptance_length, stop_at, period_flag = stats.tolist()
 
-            posterior = sample_tokens(verify_logits, self._dflash_traj_mask, temperature, top_p)
-
-            matches = block_output_ids[:, 1:] == posterior[:, :-1]
-            acceptance_length = matches.cumprod(dim=1).sum(dim=1)[0].item()
-
-            output_ids[:, start : start + acceptance_length + 1] = block_output_ids[
-                :, : acceptance_length + 1
-            ]
+            output_ids[:, start : start + acceptance_length + 1] = block[:, : acceptance_length + 1]
             output_ids[:, start + acceptance_length + 1] = posterior[:, acceptance_length]
 
             stop_position = None
             tokens_to_advance = acceptance_length + 1
 
-            accepted_tokens = output_ids[0, start : start + acceptance_length + 2]
-            is_stop = accepted_tokens == stop_token_id
-            if is_stop.any():
-                stop_position = is_stop.nonzero(as_tuple=True)[0][0].item()
+            if stop_at >= 0:
+                stop_position = stop_at
                 tokens_to_advance = stop_position
                 if stop_position < acceptance_length + 1:
                     output_ids[:, start + stop_position + 1 :] = self._dflash_mask_token_id
-            elif posterior[0, acceptance_length].item() == self._dflash_period_token_id:
+            elif period_flag:
                 stop_position = acceptance_length + 1
                 # The period ends the CoT without an explicit <cot_end>; write one so
                 # the emitted sequence matches a natural stop. Without it, the CoC
@@ -505,13 +556,15 @@ class DFlashMixin:
             start += tokens_to_advance
 
             if stop_position is not None:
+                # Piggybacked traj KV: the stop was an accepted in-block token with
+                # a forced trajectory-start slot after it.
+                traj_cached = 1 <= stop_at <= acceptance_length and stop_at + 1 < block_size
                 current_seq_len += min(stop_position + 1, block_size)
-                self._past_key_values.crop(current_seq_len)
                 break
 
+            # Rejected-draft KV needs no cleanup: the next block's verify overwrites
+            # exactly those slots before any query can attend them (A/B-validated).
             current_seq_len += acceptance_length + 1
-            if acceptance_length < block_size - 1:
-                self._past_key_values.crop(current_seq_len)
 
             # Slide the draft's context window over the newly accepted hidden states
             # (cloned to detach from the verify graph's output buffer).
@@ -540,7 +593,7 @@ class DFlashMixin:
         if stop_indices.numel() > 0:
             output_ids = output_ids[:, : num_input_tokens + stop_indices[0] + 1]
 
-        return output_ids, current_seq_len
+        return output_ids, current_seq_len, traj_cached
 
     # =========================== Generate phase ===========================
 
@@ -592,7 +645,7 @@ class DFlashMixin:
         first_token = sample_tokens(first_logits, self._dflash_traj_mask, temperature, top_p)
         dflash_output_ids[:, num_input_tokens : num_input_tokens + 1] = first_token
 
-        dflash_output_ids, current_seq_len = self._dflash_decode_loop(
+        dflash_output_ids, current_seq_len, traj_cached = self._dflash_decode_loop(
             output_ids=dflash_output_ids,
             num_input_tokens=num_input_tokens,
             position_ids=position_ids,
@@ -602,13 +655,14 @@ class DFlashMixin:
             top_p=top_p,
         )
 
-        # Feed the trajectory-start token through the target so its KV is cached
-        # before the action expert runs (logits/context are irrelevant here).
         traj_start_token = torch.tensor([[self.traj_start_token_id]], device=device)
-        traj_cache_position = torch.tensor([current_seq_len], device=device, dtype=torch.long)
-        self._dflash_text_forward(
-            "dflash_traj_forward", traj_start_token, position_ids, traj_cache_position
-        )
+        if not traj_cached:
+            # Feed the trajectory-start token through the target so its KV is cached
+            # before the action expert runs (logits/context are irrelevant here).
+            traj_cache_position = torch.tensor([current_seq_len], device=device, dtype=torch.long)
+            self._dflash_text_forward(
+                "dflash_traj_forward", traj_start_token, position_ids, traj_cache_position
+            )
 
         generated_tokens = dflash_output_ids[:, num_input_tokens:]
         return torch.cat([input_ids, generated_tokens, traj_start_token], dim=-1)

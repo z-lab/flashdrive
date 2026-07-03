@@ -201,7 +201,10 @@ class StreamingMixin:
         self._num_frames_per_view = num_frames_per_view
         self._frame_ranges = None
         self._traj_text_range = None
+        self._shift_src_index = None
+        self._shift_dst_index = None
         self.streaming_position_ids = None
+        self.streaming_cache_position = None
         self._cached_streaming_attention_mask = None
 
     def _locate_prompt_ranges(
@@ -228,20 +231,14 @@ class StreamingMixin:
     def _shift_streaming_kv_cache(self) -> None:
         """Shift each view's KV cache: move frame blocks 1..N-1 into slots 0..N-2.
 
-        Blocks are disjoint and shifted in ascending order (each source is read
-        before it is overwritten), so no intermediate copies are needed.
+        One gather + one scatter per tensor per layer (via the index tensors
+        built at first prefill) instead of one small copy per frame block —
+        the shift runs every window, so launch count matters.
         """
+        src, dst = self._shift_src_index, self._shift_dst_index
         for layer in self._past_key_values.layers:
-            for view_frames in self._frame_ranges:
-                for (dst_start, dst_end), (src_start, src_end) in zip(
-                    view_frames[:-1], view_frames[1:]
-                ):
-                    layer.keys[:, :, dst_start:dst_end, :].copy_(
-                        layer.keys[:, :, src_start:src_end, :]
-                    )
-                    layer.values[:, :, dst_start:dst_end, :].copy_(
-                        layer.values[:, :, src_start:src_end, :]
-                    )
+            layer.keys.index_copy_(2, dst, layer.keys.index_select(2, src))
+            layer.values.index_copy_(2, dst, layer.values.index_select(2, src))
 
     def _create_cache_position(self) -> torch.Tensor:
         """Cache positions of a streaming window: each view's last-frame slot + traj/text."""
@@ -291,6 +288,20 @@ class StreamingMixin:
 
         self.streaming_position_ids = position_ids
         self._frame_ranges, self._traj_text_range = self._locate_prompt_ranges(input_ids)
+
+        # Constant for the rest of the stream: the shift index pair (dst slots
+        # <- src slots for every view's frame blocks) and the streaming window's
+        # cache positions.
+        src_index, dst_index = [], []
+        for view_frames in self._frame_ranges:
+            for (dst_start, dst_end), (src_start, src_end) in zip(
+                view_frames[:-1], view_frames[1:]
+            ):
+                dst_index.append(torch.arange(dst_start, dst_end))
+                src_index.append(torch.arange(src_start, src_end))
+        self._shift_src_index = torch.cat(src_index).to(device)
+        self._shift_dst_index = torch.cat(dst_index).to(device)
+        self.streaming_cache_position = self._create_cache_position().to(device)
 
         self.vlm.model.language_model(
             inputs_embeds=inputs_embeds,
