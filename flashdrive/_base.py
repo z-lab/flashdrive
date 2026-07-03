@@ -321,6 +321,8 @@ class FlashDriveBaseMixin:
         self,
         data: dict[str, Any],
         max_new_tokens: int = 128,
+        temperature: float = 0.6,
+        top_p: float = 0.98,
         num_traj_samples: int = 6,
         num_traj_sets: int = 1,
         diffusion_kwargs: dict[str, Any] | None = None,
@@ -330,8 +332,10 @@ class FlashDriveBaseMixin:
         """Run the fully-optimized FlashDrive rollout on one window.
 
         Streaming prefill + DFlash speculative decode + action-expert diffusion.
-        The first call per stream only prefills the KV cache and returns
-        ``(None, None)`` (plus ``None`` extra when ``return_extra``).
+        ``temperature`` / ``top_p`` drive the CoT decoding (temperature 0 = greedy);
+        the defaults match the stock baseline's sampled decoding. The first call per
+        stream only prefills the KV cache and returns ``(None, None)`` (plus ``None``
+        extra when ``return_extra``).
         """
         self._torch_compile = torch_compile
 
@@ -390,6 +394,8 @@ class FlashDriveBaseMixin:
             deepstack_image_embeds=deepstack_image_embeds,
             cache_position=cache_position,
             max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
         )
 
         # ---- shared action-expert tail ----

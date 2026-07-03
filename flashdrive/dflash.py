@@ -40,11 +40,32 @@ class _TrajectoryTokenMask(NamedTuple):
     traj_vocab_size: int
 
 
-def sample_tokens(logits: torch.Tensor, traj_mask: _TrajectoryTokenMask) -> torch.Tensor:
-    """Greedy-decode tokens with the trajectory-token span masked to -inf."""
+def sample_tokens(
+    logits: torch.Tensor,
+    traj_mask: _TrajectoryTokenMask,
+    temperature: float,
+    top_p: float = 1.0,
+) -> torch.Tensor:
+    """Decode tokens with the trajectory-token span masked to -inf.
+
+    Greedy at ``temperature=0``; otherwise nucleus sampling from the
+    temperature-scaled distribution, matching the stock baseline's decoding
+    (temperature scale, then top-p filter, then sample).
+    """
     offset, size = traj_mask.traj_token_offset, traj_mask.traj_vocab_size
     logits[:, :, offset : offset + size] = float("-inf")
-    return torch.argmax(logits, dim=-1)
+    if temperature <= 0:
+        return torch.argmax(logits, dim=-1)
+    batch_size, seq_len, vocab_size = logits.shape
+    probs = torch.softmax(logits.view(-1, vocab_size) / temperature, dim=-1)
+    if top_p < 1.0:
+        sorted_probs, sorted_idx = probs.sort(dim=-1, descending=True)
+        # Drop tokens outside the nucleus: those whose preceding cumulative mass
+        # already exceeds top_p (the top-1 token is always kept).
+        outside = (sorted_probs.cumsum(dim=-1) - sorted_probs) > top_p
+        sorted_probs[outside] = 0.0
+        probs = torch.zeros_like(probs).scatter_(-1, sorted_idx, sorted_probs)
+    return torch.multinomial(probs, num_samples=1).view(batch_size, seq_len)
 
 
 def apply_rotary_pos_emb(q, k, cos, sin):
@@ -464,6 +485,8 @@ class DFlashMixin:
         num_input_tokens: int,
         target_hidden: torch.Tensor,
         max_new_tokens: int,
+        temperature: float,
+        top_p: float,
     ) -> tuple[torch.Tensor, int]:
         device = output_ids.device
         bsz = output_ids.shape[0]
@@ -491,7 +514,11 @@ class DFlashMixin:
                 draft_position_ids,
             )
 
-            block_output_ids[:, 1:] = sample_tokens(draft_logits, self._dflash_traj_mask)
+            # The draft always proposes greedily: emitted tokens are always the
+            # (sampled) posterior's — accepted positions are where draft == posterior
+            # and the bonus token is the posterior — so the draft's decoding only
+            # affects the acceptance rate, and greedy maximises it.
+            block_output_ids[:, 1:] = sample_tokens(draft_logits, self._dflash_traj_mask, 0.0)
 
             verify_cache_position = torch.arange(
                 current_seq_len, current_seq_len + block_size, device=device
@@ -502,7 +529,7 @@ class DFlashMixin:
                 verify_cache_position,
             )
 
-            posterior = sample_tokens(verify_logits, self._dflash_traj_mask)
+            posterior = sample_tokens(verify_logits, self._dflash_traj_mask, temperature, top_p)
 
             matches = block_output_ids[:, 1:] == posterior[:, :-1]
             acceptance_length = matches.cumprod(dim=1).sum(dim=1)[0].item()
@@ -580,6 +607,8 @@ class DFlashMixin:
         deepstack_image_embeds: list[torch.Tensor],
         cache_position: torch.Tensor,
         max_new_tokens: int,
+        temperature: float,
+        top_p: float,
     ) -> torch.Tensor:
         """Streaming prefill + speculative decode until ``<cot_end>``.
 
@@ -611,7 +640,11 @@ class DFlashMixin:
         )
         dflash_output_ids[:, :num_input_tokens] = self.tokenizer.pad_token_id
 
-        first_token = sample_tokens(logits.unsqueeze(1), self._dflash_traj_mask)
+        # Forbid <cot_end> as the first generated token: a zero-token CoC is never
+        # valid, and greedy decoding otherwise collapses to one on Alpamayo R1.
+        first_logits = logits.unsqueeze(1)
+        first_logits[:, :, self._dflash_stop_token_id] = float("-inf")
+        first_token = sample_tokens(first_logits, self._dflash_traj_mask, temperature, top_p)
         dflash_output_ids[:, num_input_tokens : num_input_tokens + 1] = first_token
 
         dflash_output_ids, cur_seq_len = self._dflash_decode_loop(
@@ -619,6 +652,8 @@ class DFlashMixin:
             num_input_tokens=num_input_tokens,
             target_hidden=target_hidden,
             max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
         )
 
         # Feed the trajectory-start token through the target so its KV is cached
