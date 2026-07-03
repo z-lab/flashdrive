@@ -30,15 +30,13 @@ logger = logging.getLogger(__name__)
 class FlashDriveBaseMixin:
     """Feature-agnostic FlashDrive machinery shared by all rollouts."""
 
-    def _init_flashdrive(
-        self,
-        extended_vision_ranges: bool = False,
-        force_sdpa: bool = False,
-        num_views: int = 4,
-        num_frames_per_view: int = 4,
-    ):
-        """Initialize FlashDrive state and patch the backbone for the streaming rollout."""
-        self.extended_vision_ranges = extended_vision_ranges
+    def _init_flashdrive(self, traits, num_views: int = 4, num_frames_per_view: int = 4):
+        """Initialize FlashDrive state and patch the backbone for the streaming rollout.
+
+        ``traits`` is the backbone's ``_BackboneTraits`` row (see the table in
+        :mod:`flashdrive`).
+        """
+        self.extended_vision_ranges = traits.extended_vision_ranges
         self._past_key_values = None
         self._cached_position_ids = None
         self._cached_streaming_attention_mask = None
@@ -53,7 +51,7 @@ class FlashDriveBaseMixin:
         patch_for_torch_compile(self)
         # Add euler_with_cache support to the diffusion (for action caching).
         apply_diffusion_cache_patch(type(self.diffusion))
-        if force_sdpa:  # see _BackboneTraits.force_sdpa in flashdrive/__init__.py
+        if traits.force_sdpa:  # see _BackboneTraits.force_sdpa for the why
             self.vlm.model.language_model.config._attn_implementation = "sdpa"
 
     # =========================== Properties ===========================

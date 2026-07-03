@@ -86,17 +86,13 @@ def load_flashdrive_model(base_model_path: str, device: str = "cuda"):
     projections, and attaches the DFlash draft model.
     """
     model_cls = resolve_model_class(base_model_path)
-    traits = _BACKBONE_TRAITS[model_cls]
 
     model = model_cls.from_pretrained(base_model_path, dtype=torch.bfloat16)
-    model.__class__ = type(f"FlashDrive{model_cls.__name__}", (FlashDriveMixin, model_cls), {})
-    model._init_flashdrive(
-        extended_vision_ranges=traits.extended_vision_ranges,
-        force_sdpa=traits.force_sdpa,
-    )
-    model.setup_paroquant(f"{base_model_path}-PARO")
     model = model.to(device).eval()
 
+    model.__class__ = type(f"FlashDrive{model_cls.__name__}", (FlashDriveMixin, model_cls), {})
+    model._init_flashdrive(_BACKBONE_TRAITS[model_cls])
+    model.setup_paroquant(f"{base_model_path}-PARO")
     model.setup_expert_fusion()
     model.setup_dflash(f"{base_model_path}-DFlash")
     return model

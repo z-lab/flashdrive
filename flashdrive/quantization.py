@@ -202,3 +202,7 @@ class ParoQuantMixin:
         if unexpected:
             logger.warning(f"Unexpected keys ({len(unexpected)}): {unexpected[:5]}")
         del sd
+
+        # The surgery builds its modules on CPU and the checkpoint loads CPU tensors;
+        # bring the quantized language model to the model's device.
+        self.vlm.model.language_model.to(next(self.parameters()).device)
