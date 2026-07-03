@@ -3,7 +3,7 @@
 `FlashDriveBaseMixin` holds the feature-agnostic machinery for the FlashDrive
 rollout: state init, torch.compile-wrapped primitives (`_encode` / `_action`),
 the StaticCache setup, the shared action-sampling tail, and the public
-`sample_trajectories_from_flashdrive` driver. The rollout is always fully
+`sample_trajectories_streaming` driver. The rollout is always fully
 optimized (streaming + DFlash); the streaming- and dflash-specific behaviour it
 calls into lives in :mod:`flashdrive.streaming` and :mod:`flashdrive.dflash`,
 both mixed onto the model together with this class by
@@ -317,7 +317,7 @@ class FlashDriveBaseMixin:
     # =========================== Entry point ===========================
 
     @torch.inference_mode()
-    def sample_trajectories_from_flashdrive(
+    def sample_trajectories_streaming(
         self,
         data: dict[str, Any],
         max_new_tokens: int = 128,

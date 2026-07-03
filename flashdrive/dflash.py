@@ -2,7 +2,7 @@
 
 `DFlashMixin` isolates draft-model speculative decoding: draft model setup, the
 compiled prefill/verify/draft/traj-forward primitives, the speculative decode loop,
-and the `_dflash_generate` phase that `sample_trajectories_from_flashdrive`
+and the `_dflash_generate` phase that `sample_trajectories_streaming`
 dispatches to. This module also defines the small Qwen3-based draft network
 (`DFlashDraftModel`). It runs on the streaming cache lifecycle provided by
 `StreamingMixin` and `FlashDriveBaseMixin`.

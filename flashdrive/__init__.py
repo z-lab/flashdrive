@@ -65,7 +65,7 @@ def apply_flashdrive(model):
     Usage:
         model = AlpamayoR1.from_pretrained(...)
         model = apply_flashdrive(model)
-        model.sample_trajectories_from_flashdrive(data)
+        model.sample_trajectories_streaming(data)
     """
     for model_cls, traits in _BACKBONE_TRAITS.items():
         if isinstance(model, model_cls):

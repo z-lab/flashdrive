@@ -155,7 +155,7 @@ def run_inference(release: Release, args, model, model_inputs, log=True) -> floa
     data = release.helper.to_device(model_inputs, "cuda")
     with torch.autocast("cuda", dtype=torch.bfloat16):
         if _is_optimized(args.model_path):
-            pred_xyz, _, extra = model.sample_trajectories_from_flashdrive(
+            pred_xyz, _, extra = model.sample_trajectories_streaming(
                 data=data,
                 num_traj_samples=args.num_traj_samples,
                 max_new_tokens=MAX_NEW_TOKENS,
