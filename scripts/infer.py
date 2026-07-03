@@ -35,7 +35,6 @@ torch.set_float32_matmul_precision("high")
 VERSIONS = {
     "v1": {
         "match": "r1",
-        "num_traj_samples": 1,
         "package": "alpamayo_r1",
         "model_module": "alpamayo_r1.models.alpamayo_r1",
         "model_cls": "AlpamayoR1",
@@ -43,7 +42,6 @@ VERSIONS = {
     },
     "v1p5": {
         "match": "1.5",
-        "num_traj_samples": 6,
         "package": "alpamayo1_5",
         "model_module": "alpamayo1_5.models.alpamayo1_5",
         "model_cls": "Alpamayo1_5",
@@ -108,7 +106,7 @@ def create_inputs(version: Version, args, processor):
     """
     import physical_ai_av
 
-    streaming = not args.baseline
+    streaming = _is_optimized(args.model_path)
     avdi = physical_ai_av.PhysicalAIAVDatasetInterface()
     if streaming:
         vision_start_id = processor.tokenizer.convert_tokens_to_ids("<|vision_start|>")
@@ -161,13 +159,7 @@ def run_inference(version: Version, args, model, model_inputs, log=True):
     """Run one rollout (stock baseline or optimized FlashDrive); return its minADE."""
     data = version.helper.to_device(model_inputs, "cuda")
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        if args.baseline:
-            pred_xyz, _, extra = model.sample_trajectories_from_data_with_vlm_rollout(
-                data=data,
-                num_traj_samples=args.num_traj_samples,
-                return_extra=True,
-            )
-        else:
+        if _is_optimized(args.model_path):
             pred_xyz, _, extra = model.sample_trajectories_from_flashdrive(
                 data=data,
                 num_traj_samples=args.num_traj_samples,
@@ -178,6 +170,12 @@ def run_inference(version: Version, args, model, model_inputs, log=True):
                     "cache_steps": CACHE_STEPS,
                     "int_method": "euler_with_cache",
                 },
+            )
+        else:
+            pred_xyz, _, extra = model.sample_trajectories_from_data_with_vlm_rollout(
+                data=data,
+                num_traj_samples=args.num_traj_samples,
+                return_extra=True,
             )
         if pred_xyz is None:  # streaming first prefill only caches KV
             return float("inf")
@@ -215,19 +213,19 @@ def run(version: Version, args, model, processor):
 
 
 def build_model(version: Version, args):
-    """Construct the model: stock baseline or the full optimized FlashDrive stack."""
-    if args.baseline:
-        model = version.model_cls.from_pretrained(args.model_path, dtype=torch.bfloat16)
-        return model.to(args.device).eval()
+    """Construct the model: the full optimized FlashDrive stack or a stock baseline."""
+    if _is_optimized(args.model_path):
+        # W4A8 (PARO) + FlashDrive patches + expert fusion + DFlash drafting, in one call.
+        return load_flashdrive_model(
+            base_model_path=args.model_path,
+            paro_path=f"{args.model_path}-PARO",
+            dflash_path=f"{args.model_path}-DFlash",
+            model_cls=version.model_cls,
+            device=args.device,
+        )
 
-    # W4A8 (PARO) + FlashDrive patches + expert fusion + DFlash drafting, in one call.
-    return load_flashdrive_model(
-        base_model_path=args.model_path,
-        paro_path=f"{args.model_path}-PARO",
-        dflash_path=f"{args.model_path}-DFlash",
-        model_cls=version.model_cls,
-        device=args.device,
-    )
+    model = version.model_cls.from_pretrained(args.model_path, dtype=torch.bfloat16)
+    return model.to(args.device).eval()
 
 
 def main():
@@ -244,8 +242,8 @@ def main():
     parser.add_argument(
         "--num_traj_samples",
         type=int,
-        help="Override the trajectory sample count (benchmarking). Default: the version's "
-        "native count (Alpamayo 1=1, Alpamayo 1.5=6).",
+        default=1,
+        help="Number of trajectory samples to draw per step.",
     )
     parser.add_argument("--clip_id", default="87147a1b-3eef-4c25-94d2-ec7718a49a7a")
     parser.add_argument("--t0_us", type=int, default=1_700_000)
@@ -253,11 +251,7 @@ def main():
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
 
-    args.baseline = not _is_optimized(args.model_path)
     version = load_version(args.model_path)
-    if args.num_traj_samples is None:
-        args.num_traj_samples = version.cfg["num_traj_samples"]
-
     model = build_model(version, args)
     processor = version.helper.get_processor(model.tokenizer)
     run(version, args, model, processor)
