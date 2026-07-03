@@ -98,8 +98,6 @@ def apply_flashdrive(model):
 
 def load_flashdrive_model(
     base_model_path: str,
-    paro_path: str,
-    dflash_path: str,
     *,
     model_cls,
     device: str = "cuda",
@@ -108,8 +106,9 @@ def load_flashdrive_model(
     """Load the fully-optimized FlashDrive model in one call.
 
     Builds the streaming FlashDrive stack on ``base_model_path``, swaps in the W4A8
-    Marlin modules and loads the PARO weights from ``paro_path``, fuses the action
-    expert's projections, and attaches the DFlash draft model from ``dflash_path``.
+    Marlin modules and loads the PARO weights, fuses the action expert's projections,
+    and attaches the DFlash draft model. The quantized and draft checkpoints are
+    derived from the base by suffix (``-PARO`` / ``-DFlash``).
     """
     # Deferred: importing flashdrive.quantization JIT-builds the paroquant CUDA
     # kernel (needs nvcc), so `import flashdrive` stays lightweight without it.
@@ -118,11 +117,11 @@ def load_flashdrive_model(
     model = model_cls.from_pretrained(base_model_path, dtype=dtype)
     model = apply_flashdrive(model)
     build_marlin_modules(model)
-    load_marlin_state_dict(model, paro_path)
+    load_marlin_state_dict(model, f"{base_model_path}-PARO")
     model = model.to(device).eval()
 
     fuse_expert_projections(model)
-    setup_dflash_for_model(model, dflash_path)
+    setup_dflash_for_model(model, f"{base_model_path}-DFlash")
     return model
 
 

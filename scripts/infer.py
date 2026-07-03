@@ -211,13 +211,10 @@ def run(release: Release, args, model, processor) -> None:
 def build_model(release: Release, args) -> torch.nn.Module:
     """Construct the model: the full optimized FlashDrive stack or a stock baseline."""
     if _is_optimized(args.model_path):
-        # W4A8 (PARO) + FlashDrive patches + expert fusion + DFlash drafting, in one call.
+        # W4A8 (PARO) + FlashDrive patches + expert fusion + DFlash drafting, in one
+        # call; the -PARO/-DFlash checkpoints are derived from the base by suffix.
         return load_flashdrive_model(
-            base_model_path=args.model_path,
-            paro_path=f"{args.model_path}-PARO",
-            dflash_path=f"{args.model_path}-DFlash",
-            model_cls=release.model_cls,
-            device=args.device,
+            args.model_path, model_cls=release.model_cls, device=args.device
         )
 
     model = release.model_cls.from_pretrained(args.model_path, dtype=torch.bfloat16)
