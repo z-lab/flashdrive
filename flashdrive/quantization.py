@@ -11,8 +11,6 @@ The checkpoint-production / export path (quantization, AWQ -> Marlin conversion,
 saving) is not part of inference and has been removed.
 """
 
-from __future__ import annotations
-
 import logging
 from pathlib import Path
 
@@ -204,6 +202,3 @@ class ParoQuantMixin:
         if unexpected:
             logger.warning(f"Unexpected keys ({len(unexpected)}): {unexpected[:5]}")
         del sd
-
-
-__all__ = ["ParoQuantMixin"]

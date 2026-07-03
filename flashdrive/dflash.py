@@ -658,6 +658,3 @@ class DFlashMixin:
 
         generated_tokens = dflash_output_ids[:, num_input_tokens:]
         return torch.cat([input_ids, generated_tokens, traj_start_token], dim=-1)
-
-
-__all__ = ["DFlashMixin"]
