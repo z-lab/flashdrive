@@ -1,10 +1,16 @@
 """Compose the FlashDrive feature patches onto a base Alpamayo model.
 
-FlashDrive is applied as a runtime patch: the original Alpamayo model classes
-(:class:`AlpamayoR1`, :class:`Alpamayo1_5`) are left untouched, and
-:func:`load_flashdrive_model` synthesizes a subclass that mixes the feature
-patches ahead of the original class in the MRO. Each piece lives in its own
-module:
+FlashDrive never edits upstream code; it patches at runtime, one mechanism per
+level:
+
+* the model instance: :func:`load_flashdrive_model` synthesizes a subclass
+  mixing the feature mixins ahead of the original class in the MRO;
+* backbone submodules: ``patch_backbone`` swaps each Qwen3-VL module's
+  ``__class__`` to a registered drop-in subclass (:mod:`flashdrive._backbone`);
+* the Conv3D patch-embed: replaced module-globally at import time, the one
+  patch the stock baseline path needs too (:mod:`flashdrive._backbone`).
+
+Each mixin lives in its own module:
 
 * :class:`flashdrive._base.FlashDriveBaseMixin` — shared scaffold
 * :class:`flashdrive._compile.TorchCompileMixin` — torch.compile/cudagraph machinery
@@ -39,9 +45,17 @@ class FlashDriveMixin(
 ):
     """All FlashDrive feature patches composed into a single mixin.
 
-    Method names are disjoint across the feature mixins, so the composition
-    order only affects ``__init__``-style helpers, all of which live on
-    :class:`FlashDriveBaseMixin`.
+    Method names are disjoint across the mixins, so composition order is
+    irrelevant. Each mixin contributes one ``setup_*`` method;
+    :func:`load_flashdrive_model` applies them in dependency order
+    (``setup_rollout`` first — it patches the backbone forwards the other
+    setups build on).
+
+    Isolation: mixins never call each other or touch each other's private
+    state — the driver mediates. Shared state has one writer: the base owns
+    ``_past_key_values``, ``prefill_seq_length``, ``max_cache_len``, and the
+    prompt token ids; streaming publishes ``streaming_position_ids``; dflash
+    publishes ``dflash_block_size``.
     """
 
 
@@ -87,7 +101,7 @@ def load_flashdrive_model(
     base_model_path: str,
     device: str = "cuda",
     torch_compile: str | None = "max-autotune",
-):
+) -> torch.nn.Module:
     """Load the fully-optimized FlashDrive model from its base checkpoint.
 
     The model class is resolved from the checkpoint's ``model_type``; the quantized
@@ -98,13 +112,15 @@ def load_flashdrive_model(
     compile mode for the rollout's primitives (``None`` = eager, e.g. for probing).
     """
     model_cls = resolve_model_class(base_model_path)
+    traits = _BACKBONE_TRAITS[model_cls]
 
     model = model_cls.from_pretrained(base_model_path, dtype=torch.bfloat16)
     model = model.to(device).eval()
 
     model.__class__ = type(f"FlashDrive{model_cls.__name__}", (FlashDriveMixin, model_cls), {})
-    model._init_flashdrive(_BACKBONE_TRAITS[model_cls])
+    model.setup_rollout(force_sdpa=traits.force_sdpa)
     model.setup_torch_compile(torch_compile)
+    model.setup_streaming(extended_vision_ranges=traits.extended_vision_ranges)
     model.setup_paroquant(f"{base_model_path}-PARO")
     model.setup_expert_fusion()
     model.setup_dflash(f"{base_model_path}-DFlash")

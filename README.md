@@ -1,9 +1,23 @@
 # FlashDrive: Flash Vision-Language-Action Inference For Autonomous Driving
 [![Blog](https://img.shields.io/badge/Blog-z--lab.ai-blue)](https://z-lab.ai/projects/flashdrive/)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Model-yellow)](https://huggingface.co/nvidia/Alpamayo-R1-10B)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Models-yellow)](https://huggingface.co/z-lab/Alpamayo-1.5-10B)
 [![arXiv](https://img.shields.io/badge/arXiv-coming%20soon-b31b1b)]()
 
-**FlashDrive** is algorithm-system co-design inference framework for [Alpamayo 1.5](https://huggingface.co/nvidia/Alpamayo-1.5-10B) and [Alpamayo 1](https://huggingface.co/nvidia/Alpamayo-R1-10B), NVIDIA's 10B-parameter Vision-Language-Action models for autonomous driving. It combines streaming inference, speculative reasoning, adaptive action caching, W4A8 quantization and system optimization to accelerate inference while preserving accuracy.
+**FlashDrive** is algorithm-system co-design inference framework for [Alpamayo 1.5](https://huggingface.co/nvidia/Alpamayo-1.5-10B) and [Alpamayo 1](https://huggingface.co/nvidia/Alpamayo-R1-10B), NVIDIA's 10B-parameter Vision-Language-Action models for autonomous driving. It combines streaming inference, speculative reasoning, adaptive action caching, W4A8 quantization and system optimization to accelerate inference while preserving accuracy:
+
+- **Streaming VLM inference** — the KV cache of earlier camera frames is reused across
+  windows, so each new window only prefills its latest frames.
+- **Speculative reasoning with [DFlash](https://github.com/z-lab/dflash)**
+  ([paper](https://arxiv.org/abs/2602.06036)) — a lightweight block-diffusion draft proposes
+  8-token blocks that the target model verifies in a single forward, preserving its output
+  distribution.
+- **W4A8 quantization with [ParoQuant](https://github.com/z-lab/paroquant)**
+  ([paper](https://arxiv.org/abs/2511.10645)) — pairwise-rotation INT4 weights + INT8
+  activations for the language model via vLLM's Marlin kernels; the action expert stays bf16.
+- **Adaptive action caching** — diffusion steps reuse the predicted velocity on configured
+  steps, skipping action-expert forwards.
+- **System optimizations** — fused expert projections, static KV cache, and
+  `torch.compile` with CUDA graphs.
 <br>
 
 <p align="center">
@@ -62,12 +76,46 @@ python scripts/infer.py --model_path z-lab/Alpamayo-R1-10B
 `--model_path` is the base checkpoint (default `z-lab/Alpamayo-1.5-10B`); the W4A8
 (`-PARO`) and DFlash (`-DFlash`) variants are derived from it by suffix.
 
-### 📊 Performance
-We evaluate FlashDrive on Alpamayo 1.5 running on an RTX PRO 6000. Every stage of the pipeline contributes to the overall speedup; no single optimization would have been sufficient on its own. With FlashDrive, latency drops further to 159ms, a 4.5× speedup, while ADE even improves.
+### 🤗 Checkpoints
 
-<div align="center">
-  <img src="assets/performance.png" alt="FlashDrive v.s. Alpamayo 1.5" width="100%">
-</div>
+| Model | Base | W4A8 ([ParoQuant](https://github.com/z-lab/paroquant)) | Draft ([DFlash](https://github.com/z-lab/dflash)) |
+|---|---|---|---|
+| Alpamayo 1.5 | [z-lab/Alpamayo-1.5-10B](https://huggingface.co/z-lab/Alpamayo-1.5-10B) | [-PARO](https://huggingface.co/z-lab/Alpamayo-1.5-10B-PARO) | [-DFlash](https://huggingface.co/z-lab/Alpamayo-1.5-10B-DFlash) |
+| Alpamayo 1 (R1) | [z-lab/Alpamayo-R1-10B](https://huggingface.co/z-lab/Alpamayo-R1-10B) | [-PARO](https://huggingface.co/z-lab/Alpamayo-R1-10B-PARO) | [-DFlash](https://huggingface.co/z-lab/Alpamayo-R1-10B-DFlash) |
+
+The base repositories mirror NVIDIA's weights (and inherit their
+[non-commercial license](https://huggingface.co/nvidia/Alpamayo-1.5-10B/blob/main/LICENSE));
+the companions hold the quantized language model and the speculative-decoding draft.
+Only the base path ever appears in code — everything else is derived.
+
+### 📦 Library use
+
+```python
+from flashdrive import load_flashdrive_model
+
+model = load_flashdrive_model("z-lab/Alpamayo-1.5-10B")
+
+pred_xyz, pred_rot = model.sample_trajectories_streaming(data)
+```
+
+The first call per stream only prefills the KV cache and returns `(None, None)`;
+every later window returns trajectories. See `scripts/infer.py` for building
+`data` from a PhysicalAI-AV clip.
+
+### 📊 Performance
+
+Measured end-to-end with `scripts/infer.py` on a single RTX PRO 6000, over a full
+PhysicalAI-AV clip (117 timed windows, one trajectory sample per step, sampled
+decoding). Every stage of the pipeline contributes to the overall speedup; no
+single optimization would have been sufficient on its own — and minADE improves
+on both models.
+
+| Model | Config | minADE ↓ | Latency (median / window) | Speedup |
+|---|---|---|---|---|
+| Alpamayo 1.5 | stock | 2.311 | 920 ms | 1.0× |
+| Alpamayo 1.5 | **FlashDrive** | **2.060** | **198 ms** | **4.6×** |
+| Alpamayo 1 (R1) | stock | 1.913 | 824 ms | 1.0× |
+| Alpamayo 1 (R1) | **FlashDrive** | **1.850** | **211 ms** | **3.9×** |
 
 On other consumer-grade GPU devices, FlashDrive can achieve higher speedup up to 5.7x.
 
@@ -82,5 +130,23 @@ On other consumer-grade GPU devices, FlashDrive can achieve higher speedup up to
       title={FlashDrive: Flash Vision-Language-Action Inference For Autonomous Driving},
       author={Zekai Li, Yihao Liang, Hongfei Zhang, Jian Chen, Yesheng Liang, Zhijian Liu},
       year={2026}
+}
+```
+
+FlashDrive builds on DFlash and ParoQuant; please consider citing them as well:
+
+```bibtex
+@article{chen2026dflash,
+  title   = {{DFlash: Block Diffusion for Flash Speculative Decoding}},
+  author  = {Chen, Jian and Liang, Yesheng and Liu, Zhijian},
+  journal = {arXiv preprint arXiv:2602.06036},
+  year    = {2026}
+}
+
+@inproceedings{liang2026paroquant,
+  title     = {{ParoQuant: Pairwise Rotation Quantization for Efficient Reasoning LLM Inference}},
+  author    = {Liang, Yesheng and Chen, Haisheng and Zhang, Zihan and Han, Song and Liu, Zhijian},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2026}
 }
 ```

@@ -1,18 +1,20 @@
 """ParoQuant W4A8 (INT4 weight + INT8 activation) quantization for inference.
 
-Self-contained: the rotation + quantized linear modules and ``ParoQuantMixin``,
-whose ``setup_paroquant`` swaps the model's linears for the Marlin W4A8 path
-and fills them from a pre-quantized checkpoint. The end-to-end orchestration lives
-in :func:`flashdrive.load_flashdrive_model`. Built on the external ``paroquant``
-package's rotation CUDA kernel (``torch.ops.rotation.rotate``, imported lazily at
-setup since it JIT-builds) and vLLM's Marlin kernels.
+The rotation + quantized linear modules and ``ParoQuantMixin``, whose
+``setup_paroquant`` swaps the model's linears for the Marlin W4A8 path and fills
+them from a pre-quantized checkpoint. Built on the external ``paroquant``
+package's rotation CUDA kernel (imported lazily at setup since it JIT-builds)
+and vLLM's Marlin kernels.
 
-The checkpoint-production / export path (quantization, AWQ -> Marlin conversion,
-saving) is not part of inference and has been removed.
+Not built on paroquant's own transformers backend: that path is W4A16 on
+AutoAWQ's GEMM with flat checkpoint keys, while FlashDrive needs W4A8 on vLLM
+Marlin in the nested layout the ``-PARO`` checkpoints use.
 """
 
 import logging
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -24,15 +26,16 @@ class Rotation(nn.Module):
     """Scaled pairwise rotation applied to activations before the quantized linear.
 
     The paroquant kernel supports exactly 8 rotation layers over 128-channel groups.
-    Buffers start at identity-ish defaults and are filled from the checkpoint.
+    Buffers start at deterministic identity defaults (zero angles, in-order pairs,
+    unit scales) and are filled from the checkpoint.
     """
 
-    def __init__(self, dim: int):
+    def __init__(self, dim: int) -> None:
         super().__init__()
         assert dim % 128 == 0
 
         theta = torch.zeros(8, dim // 2, dtype=torch.float16)
-        pairs = torch.randperm(128, dtype=torch.int).repeat(dim // 128)
+        pairs = torch.arange(128, dtype=torch.int).repeat(dim // 128)
         pairs = pairs.unsqueeze(0).expand(8, -1)
         channel_scales = torch.ones(1, dim, dtype=torch.float16)
 
@@ -54,7 +57,7 @@ class MarlinW4A8Linear(nn.Module):
         3. forward(x)  — dynamically quantises x to INT8, runs Marlin GEMM
     """
 
-    def __init__(self, in_features: int, out_features: int):
+    def __init__(self, in_features: int, out_features: int) -> None:
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -73,8 +76,15 @@ class MarlinW4A8Linear(nn.Module):
         self.register_buffer("bias", None)
 
     def _load_from_state_dict(
-        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
-    ):
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
         """Override to allow loading Marlin buffers whose shapes differ from
         the empty(0) placeholders created in __init__."""
         handled = {}
@@ -121,10 +131,10 @@ class MarlinW4A8Linear(nn.Module):
         )
 
 
-class RotateLinearInt4(nn.Module):
+class RotateLinearW4A8(nn.Module):
     """Rotation followed by the Marlin W4A8 linear; buffers filled from the checkpoint."""
 
-    def __init__(self, in_features: int, out_features: int):
+    def __init__(self, in_features: int, out_features: int) -> None:
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -132,7 +142,7 @@ class RotateLinearInt4(nn.Module):
         self.qlinear = MarlinW4A8Linear(in_features, out_features)
 
     @torch.no_grad()
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.rotation(x)
         x = self.qlinear(x)
         return x
@@ -141,7 +151,7 @@ class RotateLinearInt4(nn.Module):
 class BF16RotateLinearWrapper(nn.Module):
     """Runs the fp16 rotation + Marlin path inside a bf16 model (autocast-exempt)."""
 
-    def __init__(self, rotate_linear: nn.Module):
+    def __init__(self, rotate_linear: nn.Module) -> None:
         super().__init__()
         self.rotate_linear = rotate_linear
 
@@ -152,7 +162,7 @@ class BF16RotateLinearWrapper(nn.Module):
         return out.to(input_dtype)
 
 
-def _iter_linears(module):
+def _iter_linears(module: nn.Module) -> Iterator[tuple[nn.Module, str, nn.Linear]]:
     for name, child in module.named_children():
         if isinstance(child, nn.Linear):
             yield module, name, child
@@ -176,22 +186,22 @@ class ParoQuantMixin:
 
         for layer in self.vlm.model.language_model.layers:
             for parent, name, linear in list(_iter_linears(layer)):
-                quantized = RotateLinearInt4(linear.in_features, linear.out_features)
+                quantized = RotateLinearW4A8(linear.in_features, linear.out_features)
                 setattr(parent, name, BF16RotateLinearWrapper(quantized))
 
-        save_dir = Path(checkpoint_path)
-        if not save_dir.is_dir():
+        checkpoint_dir = Path(checkpoint_path)
+        if not checkpoint_dir.is_dir():
             from huggingface_hub import snapshot_download
 
-            save_dir = Path(snapshot_download(checkpoint_path))
-        safetensor_files = sorted(save_dir.glob("model*.safetensors"))
+            checkpoint_dir = Path(snapshot_download(checkpoint_path))
+        safetensor_files = sorted(checkpoint_dir.glob("model*.safetensors"))
         if not safetensor_files:
-            raise FileNotFoundError(f"No model*.safetensors shards found in {save_dir}.")
-        sd = {}
-        for f in safetensor_files:
-            sd.update(load_file(str(f), device="cpu"))
+            raise FileNotFoundError(f"No model*.safetensors shards found in {checkpoint_dir}.")
+        state_dict = {}
+        for shard in safetensor_files:
+            state_dict.update(load_file(str(shard), device="cpu"))
 
-        missing, unexpected = self.load_state_dict(sd, strict=False)
+        missing, unexpected = self.load_state_dict(state_dict, strict=False)
         if missing:
             quant_missing = [k for k in missing if "qlinear" in k or "rotation" in k]
             if quant_missing:
@@ -202,7 +212,7 @@ class ParoQuantMixin:
                 logger.info(f"Missing keys ({len(missing)}, all non-quant — OK)")
         if unexpected:
             logger.warning(f"Unexpected keys ({len(unexpected)}): {unexpected[:5]}")
-        del sd
+        del state_dict
 
         # The surgery builds its modules on CPU and the checkpoint loads CPU tensors;
         # bring the quantized language model to the model's device.

@@ -2,6 +2,9 @@
 name = "flashdrive"
 version = "0.1.0"
 description = "FlashDrive: an inference-only acceleration patch (streaming, DFlash speculative decoding, W4A8/PARO quantization) applied on top of the external Alpamayo VLA models."
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Z Lab" }]
 requires-python = "==3.12.*"
 dependencies = [
   # External Alpamayo model packages that FlashDrive patches at runtime.
@@ -30,10 +33,6 @@ include = ["flashdrive*"]
 [project.optional-dependencies]
 dev = [
   "ruff>=0.9.0",
-  "matplotlib>=3.10.7",
-  "mediapy>=1.2.4",
-  "ipykernel>=6.29.3",
-  "ipywidgets>=8.1.8",
 ]
 
 [tool.uv]

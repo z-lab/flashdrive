@@ -1,16 +1,14 @@
 """Shared FlashDrive scaffold.
 
-`FlashDriveBaseMixin` holds the feature-agnostic machinery for the FlashDrive
-rollout: state init, the compiled primitives (`_encode` / `_action`, run through
-:class:`flashdrive._compile.TorchCompileMixin`), the StaticCache setup, the
-shared action-sampling tail, and the public `sample_trajectories_streaming`
-driver. The rollout is always fully optimized; the feature-specific behaviour it
-calls into lives in the sibling feature mixins (streaming, dflash, quantization,
-expert fusion), all composed onto the model together with this class by
-:func:`flashdrive.load_flashdrive_model`.
+`FlashDriveBaseMixin` owns the rollout: `setup_rollout`, the compiled `_encode`
+/ `_action` primitives, the StaticCache lifecycle, the shared action tail, and
+the public `sample_trajectories_streaming` driver that orchestrates the feature
+mixins. Primitive and phase names follow the paper's rollout stages — encode,
+prefill, decode, action — and are pinned to them.
 """
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import einops
@@ -23,29 +21,29 @@ from alpamayo1_5.models.token_utils import (
 )
 
 from flashdrive._backbone import StaticCache, patch_backbone
-from flashdrive.diffusion import apply_diffusion_cache_patch
+from flashdrive.diffusion import euler_with_cache
 
 logger = logging.getLogger(__name__)
+
+# (pred_xyz, pred_rot) with an extra text dict when ``return_extra``; every element
+# is None on a stream's first (prefill-only) call.
+_RolloutOutput = (
+    tuple[torch.Tensor | None, torch.Tensor | None]
+    | tuple[torch.Tensor | None, torch.Tensor | None, dict[str, np.ndarray] | None]
+)
 
 
 class FlashDriveBaseMixin:
     """Feature-agnostic FlashDrive machinery shared by all rollouts."""
 
-    def _init_flashdrive(self, traits, num_views: int = 4, num_frames_per_view: int = 4):
-        """Initialize FlashDrive state and patch the backbone for the streaming rollout.
+    def setup_rollout(self, *, force_sdpa: bool) -> None:
+        """Patch the backbone and initialize the rollout's shared state.
 
-        ``traits`` is the backbone's ``_BackboneTraits`` row (see the table in
-        :mod:`flashdrive`).
+        Must run before the other setups: the fuse-aware forwards and the DFlash
+        hidden-state capture live on the patched backbone classes.
         """
-        self.extended_vision_ranges = traits.extended_vision_ranges
+        # No cache = fresh stream; the first window allocates it and prefills.
         self._past_key_values = None
-        self._cached_position_ids = None
-        self._cached_streaming_attention_mask = None
-        self.frame_ranges = None
-        self.traj_text_range = None
-        self.is_first_prefill = True
-        self.num_views = num_views
-        self.num_frames_per_view = num_frames_per_view
 
         self.traj_start_token_id = self.tokenizer.convert_tokens_to_ids(
             to_special_token("traj_future_start")
@@ -53,12 +51,8 @@ class FlashDriveBaseMixin:
         self.vision_start_token_id = self.tokenizer.convert_tokens_to_ids("<|vision_start|>")
         self.vision_end_token_id = self.tokenizer.convert_tokens_to_ids("<|vision_end|>")
 
-        # The streaming rollout requires the patched Qwen3-VL forwards (streaming
-        # RoPE, streaming_attention_mask), so patching is part of initialization.
         patch_backbone(self)
-        # Add euler_with_cache support to the diffusion (for action caching).
-        apply_diffusion_cache_patch(type(self.diffusion))
-        if traits.force_sdpa:  # see _BackboneTraits.force_sdpa for the why
+        if force_sdpa:  # see _BackboneTraits.force_sdpa for the why
             self.vlm.model.language_model.config._attn_implementation = "sdpa"
 
     # =========================== Properties ===========================
@@ -67,9 +61,10 @@ class FlashDriveBaseMixin:
     def num_action_tokens(self) -> int:
         return self.action_space.get_action_space_dims()[0]
 
-    # =========================== Utility Methods ===========================
+    # =========================== Utility methods ===========================
 
     def _find_traj_start_positions(self, output_ids: torch.Tensor) -> torch.Tensor:
+        """Index of the first trajectory-start token per sequence (last index if absent)."""
         traj_start_mask = output_ids == self.traj_start_token_id
         has_traj_start = traj_start_mask.any(dim=1)
 
@@ -82,21 +77,6 @@ class FlashDriveBaseMixin:
             traj_start_mask.int().argmax(dim=1),
             output_ids.shape[1] - 1,
         )
-
-    def _crop_static_cache(self, valid_length: int):
-        for layer in self._past_key_values.layers:
-            if layer.is_initialized:
-                layer.keys[:, :, valid_length:, :].zero_()
-                layer.values[:, :, valid_length:, :].zero_()
-
-    def _setup_static_cache(self, max_cache_len: int, max_batch_size: int):
-        """Lazily create the shared StaticCache (persistent across streaming windows)."""
-        if self._past_key_values is None:
-            self._past_key_values = StaticCache(
-                config=self.vlm.config,
-                max_cache_len=max_cache_len,
-                max_batch_size=max_batch_size,
-            )
 
     # =========================== Compiled primitives ===========================
 
@@ -120,8 +100,8 @@ class FlashDriveBaseMixin:
         pixel_values: torch.Tensor,
         image_grid_thw: torch.Tensor,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        def make_fn(b):
-            def encode_fn():
+        def make_fn(b: dict[str, Any]) -> Callable[[], tuple[torch.Tensor, list[torch.Tensor]]]:
+            def encode_fn() -> tuple[torch.Tensor, list[torch.Tensor]]:
                 pixels = b["pixel_values"].type(self.vlm.model.visual.dtype)
                 return self.vlm.model.visual(pixels, grid_thw=b["image_grid_thw"])
 
@@ -157,9 +137,11 @@ class FlashDriveBaseMixin:
             )
         action_noise = self._action_noise
 
-        def make_fn(b):
+        def make_fn(b: dict[str, Any]) -> Callable[[], torch.Tensor]:
             expert_kwargs = {"is_causal": False} if self.config.expert_non_causal_attention else {}
             action_dims = self.action_space.get_action_space_dims()
+            sample_kwargs = dict(diffusion_kwargs or {})
+            cached_euler = sample_kwargs.get("int_method") == "euler_with_cache"
 
             def step_fn(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
                 action_embeds = self.action_in_proj(x, t)
@@ -177,14 +159,25 @@ class FlashDriveBaseMixin:
                 ).last_hidden_state[:, -num_action_tokens:]
                 return self.action_out_proj(hidden).view(-1, *action_dims)
 
-            def action_fn():
+            def action_fn() -> torch.Tensor:
+                if cached_euler:
+                    return euler_with_cache(
+                        self.diffusion,
+                        noise=action_noise,
+                        batch_size=total_samples,
+                        step_fn=step_fn,
+                        device=device,
+                        cache_steps=sample_kwargs["cache_steps"],
+                        inference_step=sample_kwargs.get("inference_step")
+                        or self.diffusion.num_inference_steps,
+                    )
                 return self.diffusion.sample(
                     noise=action_noise,
                     batch_size=total_samples,
                     step_fn=step_fn,
                     device=device,
                     return_all_steps=False,
-                    **(diffusion_kwargs or {}),
+                    **sample_kwargs,
                 )
 
             return action_fn
@@ -214,27 +207,29 @@ class FlashDriveBaseMixin:
         output_ids: torch.Tensor,
         diffusion_kwargs: dict[str, Any] | None,
         return_extra: bool,
-    ):
+    ) -> _RolloutOutput:
         """Action-expert diffusion sampling + trajectory formatting (shared tail)."""
         device = output_ids.device
         batch_size = ego_history_xyz.shape[0]
         num_samples = num_traj_samples * num_traj_sets
-        cur_pos = action_start_pos[0].item()
+        action_start = action_start_pos[0].item()
 
         indices = torch.arange(self._past_key_values.max_cache_len, device=device).expand(
             num_samples, -1
         )
         is_prompt = indices < action_start_pos[:, None]
-        is_action = (indices >= cur_pos) & (indices < cur_pos + self.num_action_tokens)
+        is_action = (indices >= action_start) & (indices < action_start + self.num_action_tokens)
         attention_mask = torch.where(
             (is_prompt | is_action)[:, None, None, :], 0.0, torch.finfo(torch.float32).min
         )
 
-        cache_position = torch.arange(cur_pos, cur_pos + self.num_action_tokens, device=device)
+        cache_position = torch.arange(
+            action_start, action_start + self.num_action_tokens, device=device
+        )
 
         sampled_action = self._action(
             total_samples=batch_size * num_samples,
-            position_ids=self._cached_position_ids,
+            position_ids=self.streaming_position_ids,
             cache_position=cache_position,
             attention_mask=attention_mask,
             diffusion_kwargs=diffusion_kwargs,
@@ -273,20 +268,23 @@ class FlashDriveBaseMixin:
         num_traj_sets: int = 1,
         diffusion_kwargs: dict[str, Any] | None = None,
         return_extra: bool = False,
-    ):
+    ) -> _RolloutOutput:
         """Run the fully-optimized FlashDrive rollout on one window.
 
         Streaming prefill + DFlash speculative decode + action-expert diffusion.
         ``temperature`` / ``top_p`` drive the CoT decoding (temperature 0 = greedy);
         the defaults match the stock baseline's sampled decoding. The first call per
         stream only prefills the KV cache and returns ``(None, None)`` (plus ``None``
-        extra when ``return_extra``).
+        extra when ``return_extra``). The first call also fixes the stream's shape
+        budget — ``max_new_tokens`` and ``num_traj_samples * num_traj_sets`` size the
+        static KV cache and the compiled cudagraph shapes, so later windows must not
+        exceed them.
         """
         tokenized = data["tokenized_data"]
         input_ids = tokenized["input_ids"]
         pixel_values = tokenized["pixel_values"]
         image_grid_thw = tokenized["image_grid_thw"]
-        attention_mask = tokenized.get("attention_mask", None)
+        attention_mask = tokenized.get("attention_mask")
         ego_history_xyz = data["ego_history_xyz"]
         ego_history_rot = data["ego_history_rot"]
 
@@ -299,32 +297,30 @@ class FlashDriveBaseMixin:
             input_ids, {"ego_history_xyz": ego_history_xyz, "ego_history_rot": ego_history_rot}
         )
 
-        # ---- cache sizing + lazy allocation ----
-        if self.is_first_prefill:
-            self.prefill_seq_length = input_ids.shape[1]
-        self.max_cache_len = (
-            self.prefill_seq_length
-            + max_new_tokens
-            + self._dflash_block_size
-            + self.num_action_tokens
-        )
-        self._setup_static_cache(
-            max_cache_len=self.max_cache_len, max_batch_size=num_samples * batch_size
-        )
-
-        # ---- streaming first prefill: cache KV and bail out ----
-        if self.is_first_prefill:
+        # ---- first window: size + allocate the stream state, prefill KV, bail out ----
+        if self._past_key_values is None:
             logger.info("Streaming: First prefill - caching KV, position_ids, and attention_mask.")
+            self.prefill_seq_length = input_ids.shape[1]
+            self.max_cache_len = (
+                self.prefill_seq_length
+                + max_new_tokens
+                + self.dflash_block_size
+                + self.num_action_tokens
+            )
+            self._past_key_values = StaticCache(
+                config=self.vlm.config,
+                max_cache_len=self.max_cache_len,
+                max_batch_size=num_samples * batch_size,
+            )
             self._first_prefill(input_ids, attention_mask, pixel_values, image_grid_thw)
             self._shift_streaming_kv_cache()
-            self.is_first_prefill = False
             return (None, None, None) if return_extra else (None, None)
 
         # ---- streaming prefill inputs (drop everything before the first frame) ----
         first_vision_start = torch.where(input_ids == self.vision_start_token_id)[1][0].item()
         input_ids = input_ids[:, first_vision_start:]
         cache_position = self._create_cache_position().to(device)
-        seq_len = input_ids.shape[1]
+        window_seq_length = input_ids.shape[1]
         image_embeds, deepstack_image_embeds = self._encode(pixel_values, image_grid_thw)
         inputs_embeds, image_mask = self._embed_tokens_with_images(input_ids, image_embeds)
 
@@ -334,6 +330,8 @@ class FlashDriveBaseMixin:
             inputs_embeds=inputs_embeds,
             visual_pos_masks=image_mask[..., 0],
             deepstack_image_embeds=deepstack_image_embeds,
+            position_ids=self.streaming_position_ids,
+            streaming_attention_mask=self._ensure_streaming_attention_mask(),
             cache_position=cache_position,
             max_new_tokens=max_new_tokens,
             temperature=temperature,
@@ -352,7 +350,7 @@ class FlashDriveBaseMixin:
             self._past_key_values.expand_batch()
 
         result = self._sample_actions_and_format(
-            action_start_pos=self.prefill_seq_length + (traj_start_pos - seq_len) + 1,
+            action_start_pos=self.prefill_seq_length + (traj_start_pos - window_seq_length) + 1,
             num_traj_samples=num_traj_samples,
             num_traj_sets=num_traj_sets,
             ego_history_xyz=ego_history_xyz,

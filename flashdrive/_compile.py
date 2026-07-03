@@ -8,15 +8,28 @@ primitive and input shape — under the mode fixed at load time by
 :meth:`TorchCompileMixin.setup_torch_compile`.
 """
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import torch
 
 
+@dataclass
+class _CompiledStep:
+    """One buffer-backed primitive: persistent input buffers + its closure.
+
+    ``compiled`` starts as None and is filled on first dispatch under a compile
+    mode (after one eager warmup call).
+    """
+
+    buffers: dict[str, Any]
+    fn: Callable[[], Any]
+    compiled: Callable[[], Any] | None = None
+
+
 class TorchCompileMixin:
     """Buffer-backed ``torch.compile`` + cudagraph dispatch for hot-path primitives."""
-
-    _torch_compile: str | None = None
 
     def setup_torch_compile(self, mode: str | None) -> None:
         """Fix the ``torch.compile`` mode for the rollout's compiled primitives.
@@ -24,47 +37,34 @@ class TorchCompileMixin:
         ``mode`` is a ``torch.compile`` mode string (e.g. ``"max-autotune"``) or
         ``None`` to run everything eagerly. This is load-time configuration, not
         a per-call knob: primitives compile lazily on first use and cache their
-        compiled form, so a later mode change would only affect primitives that
-        have not run yet.
+        compiled form. Initializes the mixin's whole state — rerunning it resets
+        the primitive registry, and no primitive may run before it.
         """
         self._torch_compile = mode
+        self._compiled_step_registry: dict[str, _CompiledStep] = {}
 
-    def _dispatch_compiled(self, fn, compiled_attr: str):
-        """Run ``fn`` directly, or via a cached ``torch.compile`` + cudagraph step.
-
-        Shared tail for every compiled primitive: when compilation is disabled
-        (``_torch_compile is None``) it calls ``fn`` eagerly; otherwise it lazily
-        compiles ``fn`` (after a warmup call), caches it under ``compiled_attr``,
-        and dispatches it inside a fresh cudagraph step.
-        """
-        if self._torch_compile is None:
-            return fn()
-        if not hasattr(self, compiled_attr):
-            fn()  # Warmup
-            setattr(
-                self, compiled_attr, torch.compile(fn, mode=self._torch_compile, fullgraph=True)
-            )
-        torch.compiler.cudagraph_mark_step_begin()
-        return getattr(self, compiled_attr)()
-
-    def _compiled_step(self, key: str, tensors: dict[str, Any], make_fn):
-        """Generic driver for the buffer-backed compiled primitives.
+    def _compiled_step(
+        self,
+        key: str,
+        tensors: dict[str, Any],
+        make_fn: Callable[[dict[str, Any]], Callable[[], Any]],
+    ) -> Any:
+        """Run one buffer-backed compiled primitive.
 
         On first call (per ``key``) it allocates persistent input buffers shaped
         like ``tensors``, builds the closure once via ``make_fn(buffers)``, and
-        caches both. Every call then copies the current inputs into those buffers
-        and dispatches through :meth:`_dispatch_compiled`. Keying by ``key``
-        gives one cudagraph per input shape.
+        registers both. Every call then copies the current inputs into those
+        buffers and runs the closure — eagerly when compilation is disabled
+        (``_torch_compile is None``), otherwise via its lazily compiled form
+        inside a fresh cudagraph step. Keying by ``key`` gives one cudagraph per
+        input shape.
 
         ``tensors`` values may be a Tensor, a list/tuple of Tensors (e.g. deepstack
         embeds), or ``None`` (an absent optional input); ``buffers`` mirrors that
         structure so the closure can index it by name.
         """
-        fn_attr = f"_cstep_fn_{key}"
-        buf_attr = f"_cstep_buf_{key}"
-        compiled_attr = f"_cstep_compiled_{key}"
-
-        if not hasattr(self, fn_attr):
+        step = self._compiled_step_registry.get(key)
+        if step is None:
             buffers: dict[str, Any] = {}
             for name, t in tensors.items():
                 if t is None:
@@ -73,18 +73,23 @@ class TorchCompileMixin:
                     buffers[name] = [torch.empty_like(e) for e in t]
                 else:
                     buffers[name] = torch.empty_like(t)
-            setattr(self, buf_attr, buffers)
-            setattr(self, fn_attr, make_fn(buffers))
+            step = _CompiledStep(buffers=buffers, fn=make_fn(buffers))
+            self._compiled_step_registry[key] = step
 
-        buffers = getattr(self, buf_attr)
         for name, t in tensors.items():
             if t is None:
                 continue
-            buf = buffers[name]
+            buf = step.buffers[name]
             if isinstance(buf, list):
                 for b, e in zip(buf, t):
                     b.copy_(e)
             else:
                 buf.copy_(t)
 
-        return self._dispatch_compiled(getattr(self, fn_attr), compiled_attr)
+        if self._torch_compile is None:
+            return step.fn()
+        if step.compiled is None:
+            step.fn()  # Warmup
+            step.compiled = torch.compile(step.fn, mode=self._torch_compile, fullgraph=True)
+        torch.compiler.cudagraph_mark_step_begin()
+        return step.compiled()

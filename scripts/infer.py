@@ -14,6 +14,7 @@ import logging
 import time
 from collections.abc import Callable
 from types import ModuleType
+from typing import Any
 
 import numpy as np
 import physical_ai_av
@@ -54,7 +55,7 @@ def load_helper(model_path: str) -> ModuleType:
     return importlib.import_module(f"{package}.helper")
 
 
-def create_inputs(helper: ModuleType, args, processor) -> list[dict]:
+def create_inputs(helper: ModuleType, args: argparse.Namespace, processor: Any) -> list[dict]:
     """Build per-window model inputs (up front, so data loading stays out of the timed loop).
 
     Optimized (streaming) runs keep window 0 as the full 16-frame prefill and convert
@@ -69,8 +70,8 @@ def create_inputs(helper: ModuleType, args, processor) -> list[dict]:
 
     streaming = _is_optimized(args.model_path)
     avdi = physical_ai_av.PhysicalAIAVDatasetInterface()
-    vision_start_id = processor.tokenizer.convert_tokens_to_ids("<|vision_start|>")
-    vision_end_id = processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
+    vision_start_token_id = processor.tokenizer.convert_tokens_to_ids("<|vision_start|>")
+    vision_end_token_id = processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
 
     ego_keys = ("ego_history_xyz", "ego_history_rot", "ego_future_xyz", "ego_future_rot")
     inputs_list = []
@@ -94,13 +95,15 @@ def create_inputs(helper: ModuleType, args, processor) -> list[dict]:
         )
         model_inputs = {"tokenized_data": inputs, **{k: data[k] for k in ego_keys}}
         if streaming and window_idx > 0:
-            model_inputs = convert_to_streaming_window(model_inputs, vision_start_id, vision_end_id)
+            model_inputs = convert_to_streaming_window(
+                model_inputs, vision_start_token_id, vision_end_token_id
+            )
         inputs_list.append(model_inputs)
 
     return inputs_list
 
 
-def calc_min_ade(gt_future_xyz, pred_xyz) -> tuple[float, int]:
+def compute_min_ade(gt_future_xyz: torch.Tensor, pred_xyz: torch.Tensor) -> tuple[float, int]:
     """Return (min ADE, sample index) of the predicted trajectories vs ground truth."""
     gt_xy = gt_future_xyz.cpu()[0, 0, :, :2].T.numpy()
     pred_xy = pred_xyz.cpu().numpy()[0, 0, :, :, :2].transpose(0, 2, 1)
@@ -108,7 +111,9 @@ def calc_min_ade(gt_future_xyz, pred_xyz) -> tuple[float, int]:
     return float(diff.min()), int(diff.argmin())
 
 
-def make_sample_fn(helper: ModuleType, model, args) -> Callable:
+def make_sample_fn(
+    helper: ModuleType, model: torch.nn.Module, args: argparse.Namespace
+) -> Callable[[dict], tuple]:
     """Bind the per-run rollout once: mode, sampling kwargs, and device shipping.
 
     The returned callable maps ``model_inputs -> (pred_xyz, pred_rot, extra)``, so
@@ -127,7 +132,7 @@ def make_sample_fn(helper: ModuleType, model, args) -> Callable:
     else:
         rollout = model.sample_trajectories_from_data_with_vlm_rollout
 
-    def sample(model_inputs):
+    def sample(model_inputs: dict) -> tuple:
         data = helper.to_device(model_inputs, args.device)
         return rollout(data=data, num_traj_samples=args.num_traj_samples, return_extra=True)
 
@@ -135,21 +140,21 @@ def make_sample_fn(helper: ModuleType, model, args) -> Callable:
 
 
 @torch.inference_mode()
-def run_inference(sample: Callable, model_inputs, log=True) -> float:
+def run_inference(sample: Callable, model_inputs: dict, log: bool = True) -> float:
     """Run one rollout; return its minADE."""
     with torch.autocast("cuda", dtype=torch.bfloat16):
         pred_xyz, _, extra = sample(model_inputs)
     if pred_xyz is None:  # streaming first prefill only caches KV
         return float("inf")
 
-    min_ade, min_ade_idx = calc_min_ade(model_inputs["ego_future_xyz"], pred_xyz)
+    min_ade, min_ade_idx = compute_min_ade(model_inputs["ego_future_xyz"], pred_xyz)
     if log:
         logger.info(f"Chain-of-Causation:\n{extra['cot'][0][0][min_ade_idx]}")
         logger.info(f"MinADE: {min_ade}")
     return min_ade
 
 
-def run(sample: Callable, all_inputs: list[dict], warmup_steps: int) -> None:
+def run_benchmark(sample: Callable, all_inputs: list[dict], warmup_steps: int) -> None:
     """Warm up, then time per-window inference and report minADE + latency stats."""
     logger.info("Warmup")
     for model_inputs in all_inputs[:warmup_steps]:
@@ -172,7 +177,7 @@ def run(sample: Callable, all_inputs: list[dict], warmup_steps: int) -> None:
     )
 
 
-def build_model(args) -> torch.nn.Module:
+def build_model(args: argparse.Namespace) -> torch.nn.Module:
     """Construct the model: the full optimized FlashDrive stack or a stock baseline."""
     if _is_optimized(args.model_path):
         # W4A8 (PARO) + FlashDrive patches + expert fusion + DFlash drafting, in one
@@ -224,7 +229,7 @@ def main() -> None:
 
     logger.info("Loading inputs...")
     all_inputs = create_inputs(helper, args, processor)
-    run(sample, all_inputs, args.warmup_steps)
+    run_benchmark(sample, all_inputs, args.warmup_steps)
 
 
 if __name__ == "__main__":

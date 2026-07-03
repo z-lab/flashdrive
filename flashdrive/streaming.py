@@ -94,7 +94,9 @@ def create_streaming_attention_mask_sdpa(
 
     query_length = q_offset + traj_length
     min_val = torch.finfo(dtype).min
-    attention_mask = torch.full((1, 1, query_length, kv_length), min_val, dtype=dtype, device=device)
+    attention_mask = torch.full(
+        (1, 1, query_length, kv_length), min_val, dtype=dtype, device=device
+    )
 
     for region in query_regions:
         rows = attention_mask[:, :, region.q_start : region.q_end, :]
@@ -130,8 +132,8 @@ def create_streaming_attention_mask_sdpa(
 
 def convert_to_streaming_window(
     window: dict,
-    vision_start_id: int,
-    vision_end_id: int,
+    vision_start_token_id: int,
+    vision_end_token_id: int,
     num_views: int = 4,
     num_frames_per_view: int = 4,
 ) -> dict:
@@ -147,8 +149,8 @@ def convert_to_streaming_window(
     pixel_values = tokenized["pixel_values"]  # [total_patches, hidden]
     image_grid_thw = tokenized["image_grid_thw"]  # [num_frames, 3]
 
-    vs_positions = (input_ids == vision_start_id).nonzero(as_tuple=True)[0].tolist()
-    ve_positions = (input_ids == vision_end_id).nonzero(as_tuple=True)[0].tolist()
+    vs_positions = (input_ids == vision_start_token_id).nonzero(as_tuple=True)[0].tolist()
+    ve_positions = (input_ids == vision_end_token_id).nonzero(as_tuple=True)[0].tolist()
     num_frames = num_views * num_frames_per_view
     assert len(vs_positions) == num_frames and len(ve_positions) == num_frames
 
@@ -182,33 +184,55 @@ def convert_to_streaming_window(
 class StreamingMixin:
     """FlashDrive streaming-inference behaviour (vision frame caching)."""
 
-    def _locate_prompt_ranges(self, input_ids):
+    def setup_streaming(
+        self,
+        *,
+        extended_vision_ranges: bool,
+        num_views: int = 4,
+        num_frames_per_view: int = 4,
+    ) -> None:
+        """Initialize the streaming-window state (filled by the first prefill).
+
+        ``extended_vision_ranges`` selects the per-view KV ranges of the streaming
+        attention mask; see :func:`create_streaming_attention_mask_sdpa`.
+        """
+        self._extended_vision_ranges = extended_vision_ranges
+        self._num_views = num_views
+        self._num_frames_per_view = num_frames_per_view
+        self._frame_ranges = None
+        self._traj_text_range = None
+        self.streaming_position_ids = None
+        self._cached_streaming_attention_mask = None
+
+    def _locate_prompt_ranges(
+        self, input_ids: torch.Tensor
+    ) -> tuple[list[list[tuple[int, int]]], tuple[int, int]]:
         """Locate the prompt's layout: per-view frame ranges + the traj/text range.
 
         Returns ``(frame_ranges, traj_text_range)``: per-view lists of ``[VS]..[VE]``
         frame spans (end-exclusive), and the (start, end) of everything after the
         last vision block.
         """
-        frame_ranges = [[] for _ in range(self.num_views)]
+        frame_ranges = [[] for _ in range(self._num_views)]
 
         vision_starts = torch.where(input_ids == self.vision_start_token_id)[1]
         vision_ends = torch.where(input_ids == self.vision_end_token_id)[1]
 
         for frame_idx, (vision_start, vision_end) in enumerate(zip(vision_starts, vision_ends)):
-            view_idx = frame_idx // self.num_frames_per_view
+            view_idx = frame_idx // self._num_frames_per_view
             frame_ranges[view_idx].append((vision_start.item(), vision_end.item() + 1))
 
         traj_text_range = (vision_ends[-1].item() + 1, self.prefill_seq_length)
         return frame_ranges, traj_text_range
 
-    def _shift_streaming_kv_cache(self):
+    def _shift_streaming_kv_cache(self) -> None:
         """Shift each view's KV cache: move frame blocks 1..N-1 into slots 0..N-2.
 
         Blocks are disjoint and shifted in ascending order (each source is read
         before it is overwritten), so no intermediate copies are needed.
         """
         for layer in self._past_key_values.layers:
-            for view_frames in self.frame_ranges:
+            for view_frames in self._frame_ranges:
                 for (dst_start, dst_end), (src_start, src_end) in zip(
                     view_frames[:-1], view_frames[1:]
                 ):
@@ -223,22 +247,22 @@ class StreamingMixin:
         """Cache positions of a streaming window: each view's last-frame slot + traj/text."""
         cache_position = [
             torch.arange(start, end)
-            for start, end in (view_frames[-1] for view_frames in self.frame_ranges)
+            for start, end in (view_frames[-1] for view_frames in self._frame_ranges)
         ]
-        cache_position.append(torch.arange(self.traj_text_range[0], self.traj_text_range[1]))
+        cache_position.append(torch.arange(self._traj_text_range[0], self._traj_text_range[1]))
         return torch.cat(cache_position, dim=0)
 
     def _ensure_streaming_attention_mask(self) -> torch.Tensor:
         """Build (and cache) the streaming attention mask for the active backbone."""
         if self._cached_streaming_attention_mask is None:
             self._cached_streaming_attention_mask = create_streaming_attention_mask_sdpa(
-                frame_ranges=self.frame_ranges,
-                traj_text_range=self.traj_text_range,
+                frame_ranges=self._frame_ranges,
+                traj_text_range=self._traj_text_range,
                 kv_length=self.max_cache_len,
                 valid_length=self.prefill_seq_length,
-                device=self._cached_position_ids.device,
+                device=self.streaming_position_ids.device,
                 dtype=torch.bfloat16,
-                extended_vision_ranges=self.extended_vision_ranges,
+                extended_vision_ranges=self._extended_vision_ranges,
             )
         return self._cached_streaming_attention_mask
 
@@ -248,7 +272,7 @@ class StreamingMixin:
         attention_mask: torch.Tensor,
         pixel_values: torch.Tensor,
         image_grid_thw: torch.Tensor,
-    ):
+    ) -> None:
         """Run the full first-window prefill: cache KV, the padded position table,
         and the per-view frame ranges that every later streaming window reuses."""
         device = input_ids.device
@@ -265,8 +289,8 @@ class StreamingMixin:
             padding_pos = last_pos + torch.arange(1, padding_length + 1, device=device)
             position_ids = torch.cat([position_ids, padding_pos], dim=-1)
 
-        self._cached_position_ids = position_ids
-        self.frame_ranges, self.traj_text_range = self._locate_prompt_ranges(input_ids)
+        self.streaming_position_ids = position_ids
+        self._frame_ranges, self._traj_text_range = self._locate_prompt_ranges(input_ids)
 
         self.vlm.model.language_model(
             inputs_embeds=inputs_embeds,

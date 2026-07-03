@@ -19,7 +19,7 @@ class FusedLinear(nn.Module):
     output back per projection.
     """
 
-    def __init__(self, *linears: nn.Linear):
+    def __init__(self, *linears: nn.Linear) -> None:
         super().__init__()
         self.output_sizes = [linear.out_features for linear in linears]
         with torch.no_grad():
@@ -40,9 +40,9 @@ class ExpertFusionMixin:
         """Fuse the action expert's q/k/v and gate/up projections for fewer GEMM launches.
 
         In-place: each fused ``FusedLinear`` is built from the projections it replaces,
-        which are then deleted and the module's fuse flag flipped. Idempotent. Like
-        every setup method, this expects an ``_init_flashdrive``-initialized model
-        (the fuse-aware forwards come from the backbone patching done there).
+        which are then deleted and the module's fuse flag flipped. Idempotent.
+        Expects ``setup_rollout`` to have patched the backbone first (the
+        fuse-aware forwards live on the patched classes).
         """
         for layer in self.expert.layers:
             attn = layer.self_attn
