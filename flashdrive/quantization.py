@@ -208,8 +208,6 @@ class ParoQuantMixin:
                 logger.warning(
                     "Missing %d quantization keys: %s", len(quant_missing), quant_missing[:5]
                 )
-            else:
-                logger.debug("Missing %d keys, all non-quant (expected)", len(missing))
         if unexpected:
             logger.warning("Unexpected %d keys: %s", len(unexpected), unexpected[:5])
         del state_dict

@@ -265,7 +265,6 @@ class DFlashMixin:
         # The mask token sits one past the target's vocabulary; grow the embedding table.
         vocab_size = self.vlm.get_input_embeddings().weight.shape[0]
         if mask_token_id == vocab_size:
-            logger.debug("Resizing embeddings from %d to %d", vocab_size, vocab_size + 1)
             self.vlm.resize_token_embeddings(vocab_size + 1)
         elif mask_token_id > vocab_size:
             raise ValueError(

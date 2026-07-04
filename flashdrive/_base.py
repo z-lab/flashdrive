@@ -297,7 +297,6 @@ class FlashDriveBaseMixin:
 
         # ---- first window: size + allocate the stream state, prefill KV, bail out ----
         if self._past_key_values is None:
-            logger.debug("First streaming prefill: caching prompt KV and position table")
             self.prefill_seq_length = input_ids.shape[1]
             self.max_cache_len = (
                 self.prefill_seq_length
