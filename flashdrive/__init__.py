@@ -20,8 +20,6 @@ Each mixin lives in its own module:
 * :class:`flashdrive.fusion.ExpertFusionMixin` — expert projection fusion
 """
 
-from typing import NamedTuple
-
 import torch
 from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
 from alpamayo_r1.models.alpamayo_r1 import AlpamayoR1
@@ -59,30 +57,21 @@ class FlashDriveMixin(
     """
 
 
-class _BackboneTraits(NamedTuple):
-    """Where the supported Alpamayo backbones diverge.
-
-    extended_vision_ranges: the Cosmos (Alpamayo 1.5) prompt places camera-name /
-        frame-label text between vision blocks, so the streaming attention mask must
-        extend each view's KV range back over those tokens. Qwen3-VL (Alpamayo 1 / R1)
-        packs frames back-to-back and uses tight per-frame ranges.
-    """
-
-    extended_vision_ranges: bool
-
-
-# One row per supported backbone; everything downstream branches on these traits,
-# never on a version identity. Supporting a new Alpamayo release is one new row.
-_BACKBONE_TRAITS = {
-    AlpamayoR1: _BackboneTraits(extended_vision_ranges=False),
-    Alpamayo1_5: _BackboneTraits(extended_vision_ranges=True),
+# The supported Alpamayo backbones, mapped to whether their streaming attention
+# mask uses extended vision ranges: the Cosmos (Alpamayo 1.5) prompt places
+# camera-name / frame-label text between vision blocks, so each view's KV range
+# extends back over those tokens; Qwen3-VL (Alpamayo 1 / R1) packs frames
+# back-to-back and uses tight per-frame ranges. Adding a backbone is one new row.
+_EXTENDED_VISION_RANGES = {
+    AlpamayoR1: False,
+    Alpamayo1_5: True,
 }
 
 
 def resolve_model_class(model_path: str) -> type:
     """Resolve the Alpamayo model class from a checkpoint's ``model_type``."""
     model_type = PretrainedConfig.get_config_dict(model_path)[0]["model_type"]
-    model_classes = {cls.config_class.model_type: cls for cls in _BACKBONE_TRAITS}
+    model_classes = {cls.config_class.model_type: cls for cls in _EXTENDED_VISION_RANGES}
     if model_type not in model_classes:
         raise ValueError(
             f"Unsupported model type {model_type!r}; supported: {sorted(model_classes)}."
@@ -105,7 +94,7 @@ def from_pretrained(
     compile mode for the rollout's primitives (``None`` = eager, e.g. for probing).
     """
     model_cls = resolve_model_class(base_model_path)
-    traits = _BACKBONE_TRAITS[model_cls]
+    extended_vision_ranges = _EXTENDED_VISION_RANGES[model_cls]
 
     # Load with sdpa so the checkpoint's default flash_attention_2 never gets
     # built — FlashDrive runs entirely on sdpa (see setup_rollout), so flash-attn
@@ -124,7 +113,7 @@ def from_pretrained(
     model.__class__ = type(f"FlashDrive{model_cls.__name__}", (FlashDriveMixin, model_cls), {})
     model.setup_rollout()
     model.setup_torch_compile(torch_compile)
-    model.setup_streaming(extended_vision_ranges=traits.extended_vision_ranges)
+    model.setup_streaming(extended_vision_ranges=extended_vision_ranges)
     model.setup_paroquant(f"{base_model_path}-PARO")
     model.setup_expert_fusion()
     model.setup_dflash(f"{base_model_path}-DFlash")
