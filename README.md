@@ -44,14 +44,12 @@ uv sync
 uv pip install --no-build-isolation flash-attn
 ```
 
-`uv sync` pulls everything, including the `paroquant` rotation kernel (JIT-built on first use); `flash-attn` installs separately because it needs `--no-build-isolation`.
-
 ### Inference
 
 Benchmark a PhysicalAI-AV clip — reports minADE and per-window latency:
 
 ```bash
-python scripts/infer.py --model-path z-lab/Alpamayo-1.5-10B    # optimized FlashDrive
+python scripts/infer.py --model-path z-lab/Alpamayo-1.5-10B    # optimized
 python scripts/infer.py --model-path nvidia/Alpamayo-1.5-10B   # baseline
 ```
 
