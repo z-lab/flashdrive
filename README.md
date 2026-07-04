@@ -119,20 +119,20 @@ The base repositories mirror NVIDIA's weights and inherit their
 
 ```bibtex
 @article{li2026flashdrive,
-      title={FlashDrive: Flash Vision-Language-Action Inference For Autonomous Driving},
-      author={Zekai Li, Yihao Liang, Hongfei Zhang, Jian Chen, Yesheng Liang, Zhijian Liu},
-      year={2026}
+  title  = {{FlashDrive: Flash Vision-Language-Action Inference for Autonomous Driving}},
+  author = {Li, Zekai and Liang, Yihao and Zhang, Hongfei and Chen, Jian and Liang, Yesheng and Liu, Zhijian},
+  year   = {2026}
 }
 ```
 
 FlashDrive builds on DFlash and ParoQuant; please consider citing them as well:
 
 ```bibtex
-@article{chen2026dflash,
-  title   = {{DFlash: Block Diffusion for Flash Speculative Decoding}},
-  author  = {Chen, Jian and Liang, Yesheng and Liu, Zhijian},
-  journal = {arXiv preprint arXiv:2602.06036},
-  year    = {2026}
+@inproceedings{chen2026dflash,
+  title     = {{DFlash: Block Diffusion for Flash Speculative Decoding}},
+  author    = {Chen, Jian and Liang, Yesheng and Liu, Zhijian},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2026}
 }
 
 @inproceedings{liang2026paroquant,
