@@ -206,12 +206,12 @@ class ParoQuantMixin:
             quant_missing = [k for k in missing if "qlinear" in k or "rotation" in k]
             if quant_missing:
                 logger.warning(
-                    f"Missing quantization keys ({len(quant_missing)}): {quant_missing[:5]}"
+                    "Missing %d quantization keys: %s", len(quant_missing), quant_missing[:5]
                 )
             else:
-                logger.info(f"Missing keys ({len(missing)}, all non-quant — OK)")
+                logger.debug("Missing %d keys, all non-quant (expected)", len(missing))
         if unexpected:
-            logger.warning(f"Unexpected keys ({len(unexpected)}): {unexpected[:5]}")
+            logger.warning("Unexpected %d keys: %s", len(unexpected), unexpected[:5])
         del state_dict
 
         # The surgery builds its modules on CPU and the checkpoint loads CPU tensors;

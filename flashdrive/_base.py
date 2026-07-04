@@ -68,7 +68,7 @@ class FlashDriveBaseMixin:
 
         if not has_traj_start.all():
             missing = (~has_traj_start).nonzero(as_tuple=True)[0].tolist()
-            logger.warning(f"No <traj_future_start> token found in sequences: {missing}")
+            logger.warning("No <traj_future_start> token found in sequences: %s", missing)
 
         return torch.where(
             has_traj_start,
@@ -297,7 +297,7 @@ class FlashDriveBaseMixin:
 
         # ---- first window: size + allocate the stream state, prefill KV, bail out ----
         if self._past_key_values is None:
-            logger.info("Streaming: First prefill - caching KV, position_ids, and attention_mask.")
+            logger.debug("First streaming prefill: caching prompt KV and position table")
             self.prefill_seq_length = input_ids.shape[1]
             self.max_cache_len = (
                 self.prefill_seq_length

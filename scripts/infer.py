@@ -149,8 +149,8 @@ def run_inference(sample: Callable, model_inputs: dict, log: bool = True) -> flo
 
     min_ade, min_ade_idx = compute_min_ade(model_inputs["ego_future_xyz"], pred_xyz)
     if log:
-        logger.info(f"Chain-of-Causation:\n{extra['cot'][0][0][min_ade_idx]}")
-        logger.info(f"MinADE: {min_ade}")
+        logger.info("Chain-of-Causation:\n%s", extra["cot"][0][0][min_ade_idx])
+        logger.info("MinADE: %.4f", min_ade)
     return min_ade
 
 
@@ -168,12 +168,16 @@ def run_benchmark(sample: Callable, all_inputs: list[dict], warmup_steps: int) -
         min_ades.append(run_inference(sample, model_inputs))
         torch.cuda.synchronize()
         latencies.append((time.perf_counter() - t0) * 1000.0)
-        logger.info(f"Step {step}/{len(all_inputs)} completed | Latency: {latencies[-1]:.1f} ms")
+        logger.info("Step %d/%d completed | Latency: %.1f ms", step, len(all_inputs), latencies[-1])
 
-    logger.info(f"Average MinADE: {np.mean(min_ades)}")
+    logger.info("Average MinADE: %.4f", np.mean(min_ades))
     logger.info(
-        f"LATENCY_SUMMARY ms: mean={np.mean(latencies):.1f} median={np.median(latencies):.1f} "
-        f"min={np.min(latencies):.1f} p90={np.percentile(latencies, 90):.1f} n={len(latencies)}"
+        "LATENCY_SUMMARY ms: mean=%.1f median=%.1f min=%.1f p90=%.1f n=%d",
+        np.mean(latencies),
+        np.median(latencies),
+        np.min(latencies),
+        np.percentile(latencies, 90),
+        len(latencies),
     )
 
 

@@ -252,7 +252,7 @@ class DFlashMixin:
         """
         param = next(self.parameters())
 
-        logger.info(f"Loading DFlash draft model from {checkpoint_path}")
+        logger.info("Loading DFlash draft model from %s", checkpoint_path)
         draft_model = (
             DFlashDraftModel.from_pretrained(checkpoint_path, dtype=param.dtype)
             .to(param.device)
@@ -265,7 +265,7 @@ class DFlashMixin:
         # The mask token sits one past the target's vocabulary; grow the embedding table.
         vocab_size = self.vlm.get_input_embeddings().weight.shape[0]
         if mask_token_id == vocab_size:
-            logger.info(f"[DFlash] Resizing embeddings from {vocab_size} to {vocab_size + 1}")
+            logger.debug("Resizing embeddings from %d to %d", vocab_size, vocab_size + 1)
             self.vlm.resize_token_embeddings(vocab_size + 1)
         elif mask_token_id > vocab_size:
             raise ValueError(
@@ -279,7 +279,7 @@ class DFlashMixin:
             from huggingface_hub import hf_hub_download
 
             mask_emb_file = Path(hf_hub_download(checkpoint_path, "mask_embedding.pt"))
-        logger.info(f"[DFlash] Loading mask embedding from {mask_emb_file}")
+        logger.debug("Loading mask embedding from %s", mask_emb_file)
         mask_emb = torch.load(mask_emb_file, map_location=param.device, weights_only=True)
         embeddings = self.vlm.get_input_embeddings()
         with torch.no_grad():
@@ -303,10 +303,11 @@ class DFlashMixin:
         self.vlm.model.language_model.set_capture_layer_ids(draft_model.target_layer_ids)
 
         logger.info(
-            f"DFlash configured: block_size={self.dflash_block_size}, "
-            f"context_len={self._dflash_context_len}, "
-            f"target_layers={draft_model.target_layer_ids}, "
-            f"mask_token_id={self._dflash_mask_token_id}"
+            "DFlash configured: block_size=%d, context_len=%s, target_layers=%s, mask_token_id=%d",
+            self.dflash_block_size,
+            self._dflash_context_len,
+            draft_model.target_layer_ids,
+            self._dflash_mask_token_id,
         )
 
     # =========================== Compiled primitives ===========================
