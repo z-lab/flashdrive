@@ -66,23 +66,16 @@ class _BackboneTraits(NamedTuple):
         frame-label text between vision blocks, so the streaming attention mask must
         extend each view's KV range back over those tokens. Qwen3-VL (Alpamayo 1 / R1)
         packs frames back-to-back and uses tight per-frame ranges.
-    force_sdpa: DFlash's multi-token block verify builds its mask via
-        ``create_causal_mask``, whose result under flash_attention_2 vs sdpa is
-        consumed differently by the two backbones. Empirically Cosmos needs the
-        explicit sdpa mask (flash_attention_2 -> None -> non-causal block -> garbage),
-        while Qwen3-VL needs flash_attention_2 (sdpa's explicit mask makes it emit an
-        empty CoT).
     """
 
     extended_vision_ranges: bool
-    force_sdpa: bool
 
 
 # One row per supported backbone; everything downstream branches on these traits,
 # never on a version identity. Supporting a new Alpamayo release is one new row.
 _BACKBONE_TRAITS = {
-    AlpamayoR1: _BackboneTraits(extended_vision_ranges=False, force_sdpa=False),
-    Alpamayo1_5: _BackboneTraits(extended_vision_ranges=True, force_sdpa=True),
+    AlpamayoR1: _BackboneTraits(extended_vision_ranges=False),
+    Alpamayo1_5: _BackboneTraits(extended_vision_ranges=True),
 }
 
 
@@ -118,7 +111,7 @@ def from_pretrained(
     model = model.to(device).eval()
 
     model.__class__ = type(f"FlashDrive{model_cls.__name__}", (FlashDriveMixin, model_cls), {})
-    model.setup_rollout(force_sdpa=traits.force_sdpa)
+    model.setup_rollout()
     model.setup_torch_compile(torch_compile)
     model.setup_streaming(extended_vision_ranges=traits.extended_vision_ranges)
     model.setup_paroquant(f"{base_model_path}-PARO")

@@ -36,7 +36,7 @@ _RolloutOutput = (
 class FlashDriveBaseMixin:
     """Feature-agnostic FlashDrive machinery shared by all rollouts."""
 
-    def setup_rollout(self, *, force_sdpa: bool) -> None:
+    def setup_rollout(self) -> None:
         """Patch the backbone and initialize the rollout's shared state.
 
         Must run before the other setups: the fuse-aware forwards and the DFlash
@@ -52,8 +52,10 @@ class FlashDriveBaseMixin:
         self.vision_end_token_id = self.tokenizer.convert_tokens_to_ids("<|vision_end|>")
 
         patch_backbone(self)
-        if force_sdpa:  # see _BackboneTraits.force_sdpa for the why
-            self.vlm.model.language_model.config._attn_implementation = "sdpa"
+        # The patched text attention always runs through sdpa; set the config to
+        # match so create_causal_mask builds the sdpa-shaped mask for the block
+        # verify. Uniform across backbones (validated on R1 and 1.5).
+        self.vlm.model.language_model.config._attn_implementation = "sdpa"
 
     # =========================== Properties ===========================
 
