@@ -38,7 +38,12 @@ dev = [
 [tool.uv]
 # The external Alpamayo packages pin torch==2.8.0; override so the project's
 # torch==2.9.1 wins and `uv lock`/`uv sync` resolve cleanly. Targets CUDA 12.8.
-override-dependencies = ["torch==2.9.1"]
+override-dependencies = [
+  "torch==2.9.1",
+  # FlashDrive is all-sdpa; drop the alpamayo-declared flash-attn (unused,
+  # and a slow/RAM-heavy source build). Never-true marker excludes it.
+  "flash-attn; platform_system == 'FlashDriveNever'",
+]
 
 [tool.ruff]
 line-length = 100

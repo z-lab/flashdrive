@@ -107,7 +107,15 @@ def from_pretrained(
     model_cls = resolve_model_class(base_model_path)
     traits = _BACKBONE_TRAITS[model_cls]
 
-    model = model_cls.from_pretrained(base_model_path, dtype=torch.bfloat16)
+    # Load with sdpa so the checkpoint's default flash_attention_2 never gets
+    # built — FlashDrive runs entirely on sdpa (see setup_rollout), so flash-attn
+    # is not needed at all. The config carries a custom ``attn_implementation``
+    # attribute the alpamayo loader reads, so set both it and the transformers
+    # one before constructing the model.
+    config = model_cls.config_class.from_pretrained(base_model_path)
+    config.attn_implementation = "sdpa"
+    config._attn_implementation = "sdpa"
+    model = model_cls.from_pretrained(base_model_path, config=config, dtype=torch.bfloat16)
     model = model.to(device).eval()
 
     model.__class__ = type(f"FlashDrive{model_cls.__name__}", (FlashDriveMixin, model_cls), {})
