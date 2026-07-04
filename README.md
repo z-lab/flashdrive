@@ -2,11 +2,9 @@
 
 **Flash Vision-Language-Action Inference for Autonomous Driving**
 
-<p align="center">
-  <img src="https://img.shields.io/badge/arXiv-coming%20soon-b31b1b.svg" alt="Paper">
-  <a href="https://z-lab.ai/projects/flashdrive/"><img src="https://img.shields.io/badge/Blog-FlashDrive-blue" alt="Blog"></a>
-  <a href="https://huggingface.co/collections/z-lab/flashdrive"><img src="https://img.shields.io/badge/%F0%9F%A4%97-Models-yellow" alt="Models"></a>
-</p>
+![Paper](https://img.shields.io/badge/arXiv-coming%20soon-b31b1b.svg)
+[![Blog](https://img.shields.io/badge/Blog-FlashDrive-blue)](https://z-lab.ai/projects/flashdrive/)
+[![Models](https://img.shields.io/badge/%F0%9F%A4%97-Models-yellow)](https://huggingface.co/collections/z-lab/flashdrive)
 
 **FlashDrive** is an algorithm-system co-design inference framework for [Alpamayo 1.5](https://huggingface.co/nvidia/Alpamayo-1.5-10B) and [Alpamayo 1](https://huggingface.co/nvidia/Alpamayo-R1-10B), NVIDIA's 10B-parameter Vision-Language-Action models for autonomous driving. It reaches a **4.6× lower per-window latency without losing accuracy** by combining five techniques, no single one of which is sufficient on its own:
 
