@@ -85,49 +85,55 @@ def resolve_model_class(model_path: str) -> type:
     return model_classes[model_type]
 
 
-def load_backbone(base_model_path: str) -> torch.nn.Module:
-    """Load a base Alpamayo model configured for sdpa, without the FlashDrive stack.
+def _is_optimized(model_path: str) -> bool:
+    """True for a z-lab (optimized FlashDrive) checkpoint, False for an upstream base.
 
-    Shared by :func:`from_pretrained` (which patches on top) and the stock baseline.
-    FlashDrive runs entirely on sdpa, so nothing needs flash-attn. The alpamayo
-    loader builds the VLM (and its sdpa-capable submodels) from the custom
-    ``attn_implementation``, while transformers' load gate reads the standard
-    ``_attn_implementation`` and requires ``_supports_sdpa`` — the wrapper advertises
-    flash-attn but not sdpa despite delegating to sdpa submodels.
+    FlashDrive publishes its optimized checkpoints — and the ``-PARO`` / ``-DFlash``
+    companions — under the ``z-lab`` org; the originals live under ``nvidia``.
     """
-    model_cls = resolve_model_class(base_model_path)
-    model_cls._supports_sdpa = True
-    config = model_cls.config_class.from_pretrained(base_model_path)
-    config.attn_implementation = config._attn_implementation = "sdpa"
-    return model_cls.from_pretrained(base_model_path, config=config, dtype=torch.bfloat16)
+    return model_path.split("/", 1)[0].lower() == "z-lab"
 
 
 def from_pretrained(
-    base_model_path: str,
+    model_path: str,
     device: str = "cuda",
     torch_compile: str | None = "max-autotune",
 ) -> torch.nn.Module:
-    """Load the fully-optimized FlashDrive model from its base checkpoint.
+    """Load an Alpamayo model from ``model_path`` — optimized FlashDrive or original.
 
-    The model class is resolved from the checkpoint's ``model_type``; the quantized
-    and draft checkpoints are derived from the base by suffix (``-PARO`` /
-    ``-DFlash``). Loads the sdpa backbone, mixes the FlashDrive rollout onto it,
-    patches the backbone modules, quantizes the language model (W4A8), fuses the
-    action expert's projections, and attaches the DFlash draft model.
-    ``torch_compile`` fixes the compile mode for the rollout's primitives
-    (``None`` = eager, e.g. for probing).
+    A ``z-lab`` checkpoint loads the full FlashDrive stack (streaming, DFlash
+    speculative decoding, W4A8/PARO quantization, expert fusion, action caching, and
+    ``torch.compile``); an upstream ``nvidia`` checkpoint loads the original model.
+    Either way the model class and Alpamayo release (1 vs 1.5) are resolved from the
+    checkpoint's config, and the model runs on sdpa (no flash-attn).
+
+    For the optimized stack, the ``-PARO`` / ``-DFlash`` companion checkpoints are
+    derived from the base path by suffix and fetched automatically. ``torch_compile``
+    fixes the compile mode for the rollout's primitives (``None`` = eager, e.g. for
+    probing); it is ignored for the original model.
     """
-    model_cls = resolve_model_class(base_model_path)
-    model = load_backbone(base_model_path).to(device).eval()
+    # FlashDrive runs entirely on sdpa, so nothing needs flash-attn. The alpamayo
+    # loader builds the VLM (and its sdpa-capable submodels) from the custom
+    # ``attn_implementation``, while transformers' load gate reads the standard
+    # ``_attn_implementation`` and requires ``_supports_sdpa`` — the wrapper advertises
+    # flash-attn but not sdpa despite delegating to sdpa submodels.
+    model_cls = resolve_model_class(model_path)
+    model_cls._supports_sdpa = True
+    config = model_cls.config_class.from_pretrained(model_path)
+    config.attn_implementation = config._attn_implementation = "sdpa"
+    model = model_cls.from_pretrained(model_path, config=config, dtype=torch.bfloat16)
+    model = model.to(device).eval()
+    if not _is_optimized(model_path):
+        return model
 
     model.__class__ = type(f"FlashDrive{model_cls.__name__}", (FlashDriveMixin, model_cls), {})
     model.setup_rollout()
     model.setup_torch_compile(torch_compile)
     model.setup_streaming(extended_vision_ranges=_EXTENDED_VISION_RANGES[model_cls])
-    model.setup_paroquant(f"{base_model_path}-PARO")
+    model.setup_paroquant(f"{model_path}-PARO")
     model.setup_expert_fusion()
-    model.setup_dflash(f"{base_model_path}-DFlash")
+    model.setup_dflash(f"{model_path}-DFlash")
     return model
 
 
-__all__ = ["from_pretrained", "load_backbone", "resolve_model_class"]
+__all__ = ["FlashDriveMixin", "from_pretrained", "resolve_model_class"]

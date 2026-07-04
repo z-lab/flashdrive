@@ -40,11 +40,6 @@ DIFFUSION_STEPS = 8
 CACHE_STEPS = [3, 4, 5, 6]
 
 
-def _is_optimized(model_path: str) -> bool:
-    """True for a z-lab (optimized) checkpoint; False for a stock (nvidia) baseline."""
-    return model_path.split("/", 1)[0].lower() == "z-lab"
-
-
 def load_helper(model_path: str) -> ModuleType:
     """Import the ``helper`` module of the checkpoint's Alpamayo package.
 
@@ -55,7 +50,9 @@ def load_helper(model_path: str) -> ModuleType:
     return importlib.import_module(f"{package}.helper")
 
 
-def create_inputs(helper: ModuleType, args: argparse.Namespace, processor: Any) -> list[dict]:
+def create_inputs(
+    helper: ModuleType, args: argparse.Namespace, processor: Any, streaming: bool
+) -> list[dict]:
     """Build per-window model inputs (up front, so data loading stays out of the timed loop).
 
     Optimized (streaming) runs keep window 0 as the full 16-frame prefill and convert
@@ -68,7 +65,6 @@ def create_inputs(helper: ModuleType, args: argparse.Namespace, processor: Any) 
     # Alpamayo 1.5 conditions its prompt on camera indices; detect from the helper.
     camera_conditioned = "camera_indices" in inspect.signature(helper.create_message).parameters
 
-    streaming = _is_optimized(args.model_path)
     avdi = physical_ai_av.PhysicalAIAVDatasetInterface()
     vision_start_token_id = processor.tokenizer.convert_tokens_to_ids("<|vision_start|>")
     vision_end_token_id = processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
@@ -112,14 +108,14 @@ def compute_min_ade(gt_future_xyz: torch.Tensor, pred_xyz: torch.Tensor) -> tupl
 
 
 def make_sample_fn(
-    helper: ModuleType, model: torch.nn.Module, args: argparse.Namespace
+    helper: ModuleType, model: torch.nn.Module, optimized: bool, args: argparse.Namespace
 ) -> Callable[[dict], tuple]:
     """Bind the per-run rollout once: mode, sampling kwargs, and device shipping.
 
     The returned callable maps ``model_inputs -> (pred_xyz, pred_rot, extra)``, so
     the benchmark loop stays mode-blind.
     """
-    if _is_optimized(args.model_path):
+    if optimized:
         rollout = functools.partial(
             model.sample_trajectories_streaming,
             max_new_tokens=MAX_NEW_TOKENS,
@@ -181,18 +177,6 @@ def run_benchmark(sample: Callable, all_inputs: list[dict], warmup_steps: int) -
     )
 
 
-def build_model(args: argparse.Namespace) -> torch.nn.Module:
-    """Construct the model: the full optimized FlashDrive stack or a stock baseline."""
-    if _is_optimized(args.model_path):
-        # W4A8 (PARO) + FlashDrive patches + expert fusion + DFlash drafting, in one
-        # call; the -PARO/-DFlash checkpoints are derived from the base by suffix.
-        return flashdrive.from_pretrained(args.model_path, device=args.device)
-
-    # Stock baseline: the same sdpa backbone without the FlashDrive stack (so it
-    # also runs without flash-attn, and the before/after delta is purely FlashDrive).
-    return flashdrive.load_backbone(args.model_path).to(args.device).eval()
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -227,12 +211,13 @@ def main() -> None:
     args = parser.parse_args()
 
     helper = load_helper(args.model_path)
-    model = build_model(args)
+    model = flashdrive.from_pretrained(args.model_path, device=args.device)
+    optimized = isinstance(model, flashdrive.FlashDriveMixin)
     processor = helper.get_processor(model.tokenizer)
-    sample = make_sample_fn(helper, model, args)
+    sample = make_sample_fn(helper, model, optimized, args)
 
     logger.info("Loading inputs...")
-    all_inputs = create_inputs(helper, args, processor)
+    all_inputs = create_inputs(helper, args, processor, streaming=optimized)
     run_benchmark(sample, all_inputs, args.warmup_steps)
 
 
