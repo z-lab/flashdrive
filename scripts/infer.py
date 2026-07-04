@@ -114,6 +114,7 @@ def make_sample_fn(
     optimized: bool,
     device: str,
     num_traj_samples: int,
+    temperature: float,
 ) -> Callable[[dict], tuple]:
     """Bind the per-run rollout once: mode, sampling kwargs, and device shipping.
 
@@ -135,7 +136,12 @@ def make_sample_fn(
 
     def sample(model_inputs: dict) -> tuple:
         data = helper.to_device(model_inputs, device)
-        return rollout(data=data, num_traj_samples=num_traj_samples, return_extra=True)
+        return rollout(
+            data=data,
+            num_traj_samples=num_traj_samples,
+            temperature=temperature,
+            return_extra=True,
+        )
 
     return sample
 
@@ -204,6 +210,13 @@ def main() -> None:
         help="Number of trajectory samples to draw per step.",
     )
     parser.add_argument(
+        "--temperature",
+        type=float,
+        default=0.0,
+        help="CoT decoding temperature (0 = greedy; 0.6 matches the original "
+        "model's sampled decoding).",
+    )
+    parser.add_argument(
         "--clip-id",
         default="87147a1b-3eef-4c25-94d2-ec7718a49a7a",
         help="PhysicalAI-AV clip to evaluate.",
@@ -217,7 +230,9 @@ def main() -> None:
     model = flashdrive.from_pretrained(args.model_path, device=args.device)
     optimized = isinstance(model, flashdrive.FlashDriveMixin)
     processor = helper.get_processor(model.tokenizer)
-    sample = make_sample_fn(helper, model, optimized, args.device, args.num_traj_samples)
+    sample = make_sample_fn(
+        helper, model, optimized, args.device, args.num_traj_samples, args.temperature
+    )
 
     logger.info("Loading inputs...")
     all_inputs = create_inputs(
