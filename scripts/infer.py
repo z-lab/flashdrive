@@ -22,7 +22,7 @@ import torch
 
 # Importing flashdrive also applies, as a side effect, the torch 2.9 Conv3D->Linear
 # fix (in flashdrive._backbone) that the stock baseline path relies on too.
-from flashdrive import load_flashdrive_model, resolve_model_class
+import flashdrive
 from flashdrive.streaming import convert_to_streaming_window
 
 logging.basicConfig(
@@ -51,7 +51,7 @@ def load_helper(model_path: str) -> ModuleType:
     The package is derived from the model class that :func:`resolve_model_class`
     reads out of the checkpoint's config -- no name conventions involved.
     """
-    package = resolve_model_class(model_path).__module__.split(".")[0]
+    package = flashdrive.resolve_model_class(model_path).__module__.split(".")[0]
     return importlib.import_module(f"{package}.helper")
 
 
@@ -182,9 +182,9 @@ def build_model(args: argparse.Namespace) -> torch.nn.Module:
     if _is_optimized(args.model_path):
         # W4A8 (PARO) + FlashDrive patches + expert fusion + DFlash drafting, in one
         # call; the -PARO/-DFlash checkpoints are derived from the base by suffix.
-        return load_flashdrive_model(args.model_path, device=args.device)
+        return flashdrive.from_pretrained(args.model_path, device=args.device)
 
-    model_cls = resolve_model_class(args.model_path)
+    model_cls = flashdrive.resolve_model_class(args.model_path)
     model = model_cls.from_pretrained(args.model_path, dtype=torch.bfloat16)
     return model.to(args.device).eval()
 

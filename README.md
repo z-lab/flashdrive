@@ -90,9 +90,9 @@ python scripts/infer.py --model-path z-lab/Alpamayo-R1-10B
 ### Library
 
 ```python
-from flashdrive import load_flashdrive_model
+import flashdrive
 
-model = load_flashdrive_model("z-lab/Alpamayo-1.5-10B")
+model = flashdrive.from_pretrained("z-lab/Alpamayo-1.5-10B")
 
 pred_xyz, pred_rot = model.sample_trajectories_streaming(data)
 ```
@@ -104,7 +104,7 @@ every later window returns trajectories. See `scripts/infer.py` for building
 ## Models
 
 All checkpoints are on the [Hugging Face collection](https://huggingface.co/collections/z-lab/flashdrive).
-`load_flashdrive_model` takes the **base** path; the W4A8 (`-PARO`) and DFlash
+`flashdrive.from_pretrained` takes the **base** path; the W4A8 (`-PARO`) and DFlash
 (`-DFlash`) companions are derived from it by suffix and fetched automatically.
 
 | Model | Base | W4A8 ([ParoQuant](https://github.com/z-lab/paroquant)) | Draft ([DFlash](https://github.com/z-lab/dflash)) |

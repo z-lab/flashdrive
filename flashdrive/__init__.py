@@ -3,7 +3,7 @@
 FlashDrive never edits upstream code; it patches at runtime, one mechanism per
 level:
 
-* the model instance: :func:`load_flashdrive_model` synthesizes a subclass
+* the model instance: :func:`from_pretrained` synthesizes a subclass
   mixing the feature mixins ahead of the original class in the MRO;
 * backbone submodules: ``patch_backbone`` swaps each Qwen3-VL module's
   ``__class__`` to a registered drop-in subclass (:mod:`flashdrive._backbone`);
@@ -47,7 +47,7 @@ class FlashDriveMixin(
 
     Method names are disjoint across the mixins, so composition order is
     irrelevant. Each mixin contributes one ``setup_*`` method;
-    :func:`load_flashdrive_model` applies them in dependency order
+    :func:`from_pretrained` applies them in dependency order
     (``setup_rollout`` first — it patches the backbone forwards the other
     setups build on).
 
@@ -97,7 +97,7 @@ def resolve_model_class(model_path: str) -> type:
     return model_classes[model_type]
 
 
-def load_flashdrive_model(
+def from_pretrained(
     base_model_path: str,
     device: str = "cuda",
     torch_compile: str | None = "max-autotune",
@@ -127,4 +127,4 @@ def load_flashdrive_model(
     return model
 
 
-__all__ = ["load_flashdrive_model", "resolve_model_class"]
+__all__ = ["from_pretrained", "resolve_model_class"]
