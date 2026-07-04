@@ -96,18 +96,22 @@ def from_pretrained(
     model_cls = resolve_model_class(base_model_path)
     extended_vision_ranges = _EXTENDED_VISION_RANGES[model_cls]
 
-    # Load with sdpa so the checkpoint's default flash_attention_2 never gets
-    # built — FlashDrive runs entirely on sdpa (see setup_rollout), so flash-attn
-    # is not needed at all. The alpamayo wrapper advertises flash-attn but not
-    # sdpa support, though it delegates to sdpa-capable submodels (Qwen3-VL, the
-    # Qwen3 expert); declare it so the load passes transformers' support gate.
-    # The config carries a custom ``attn_implementation`` attribute the alpamayo
-    # loader reads, so set both it and the transformers one.
+    # FlashDrive runs entirely on sdpa; configure it end to end here so nothing
+    # needs flash-attn. Three coupled settings:
+    #  1. Declare sdpa support on the alpamayo wrapper — it advertises flash-attn
+    #     but not sdpa, though it delegates to sdpa-capable submodels (Qwen3-VL,
+    #     the Qwen3 expert), so the load fails transformers' support gate without.
+    #  2. Load with sdpa (both the alpamayo-custom ``attn_implementation`` and the
+    #     transformers ``_attn_implementation``) so the checkpoint's default
+    #     flash_attention_2 is never built.
+    #  3. Set the language model to sdpa so create_causal_mask builds sdpa-shaped
+    #     masks for the DFlash block verify.
     model_cls._supports_sdpa = True
     config = model_cls.config_class.from_pretrained(base_model_path)
     config.attn_implementation = "sdpa"
     config._attn_implementation = "sdpa"
     model = model_cls.from_pretrained(base_model_path, config=config, dtype=torch.bfloat16)
+    model.vlm.model.language_model.config._attn_implementation = "sdpa"
     model = model.to(device).eval()
 
     model.__class__ = type(f"FlashDrive{model_cls.__name__}", (FlashDriveMixin, model_cls), {})
