@@ -56,10 +56,10 @@ uv pip install --no-build-isolation flash-attn
 
 ```bash
 python scripts/infer.py --model-path z-lab/Alpamayo-1.5-10B    # optimized FlashDrive
-python scripts/infer.py --model-path nvidia/Alpamayo-1.5-10B   # stock baseline, for before/after timing
+python scripts/infer.py --model-path nvidia/Alpamayo-1.5-10B   # baseline, for before/after timing
 ```
 
-A **z-lab** checkpoint runs the optimized stack; an **nvidia** checkpoint runs the stock model. Swap in an R1 path (see [Models](#models)) for Alpamayo 1.
+A **z-lab** checkpoint runs the optimized stack; an **nvidia** checkpoint runs the original model. Swap in an R1 path (see [Models](#models)) for Alpamayo 1.
 
 ### Library
 
