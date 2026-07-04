@@ -1,9 +1,14 @@
-# FlashDrive: Flash Vision-Language-Action Inference For Autonomous Driving
-[![Blog](https://img.shields.io/badge/Blog-z--lab.ai-blue)](https://z-lab.ai/projects/flashdrive/)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Models-yellow)](https://huggingface.co/z-lab/Alpamayo-1.5-10B)
-[![arXiv](https://img.shields.io/badge/arXiv-coming%20soon-b31b1b)]()
+# FlashDrive
 
-**FlashDrive** is algorithm-system co-design inference framework for [Alpamayo 1.5](https://huggingface.co/nvidia/Alpamayo-1.5-10B) and [Alpamayo 1](https://huggingface.co/nvidia/Alpamayo-R1-10B), NVIDIA's 10B-parameter Vision-Language-Action models for autonomous driving. It combines streaming inference, speculative reasoning, adaptive action caching, W4A8 quantization and system optimization to accelerate inference while preserving accuracy:
+**Flash Vision-Language-Action Inference for Autonomous Driving**
+
+<p align="center">
+  <img src="https://img.shields.io/badge/arXiv-coming%20soon-b31b1b.svg" alt="Paper">
+  <a href="https://z-lab.ai/projects/flashdrive/"><img src="https://img.shields.io/badge/Blog-FlashDrive-blue" alt="Blog"></a>
+  <a href="https://huggingface.co/collections/z-lab/flashdrive"><img src="https://img.shields.io/badge/%F0%9F%A4%97-Models-yellow" alt="Models"></a>
+</p>
+
+**FlashDrive** is an algorithm-system co-design inference framework for [Alpamayo 1.5](https://huggingface.co/nvidia/Alpamayo-1.5-10B) and [Alpamayo 1](https://huggingface.co/nvidia/Alpamayo-R1-10B), NVIDIA's 10B-parameter Vision-Language-Action models for autonomous driving. It reaches a **4.6× lower per-window latency without losing accuracy** by combining five techniques, no single one of which is sufficient on its own:
 
 - **Streaming VLM inference** — the KV cache of earlier camera frames is reused across
   windows, so each new window only prefills its latest frames.
@@ -16,8 +21,8 @@
   activations for the language model via vLLM's Marlin kernels; the action expert stays bf16.
 - **Adaptive action caching** — diffusion steps reuse the predicted velocity on configured
   steps, skipping action-expert forwards.
-- **System optimizations** — fused expert projections, static KV cache, and
-  `torch.compile` with CUDA graphs.
+- **System optimizations** — a static KV cache, fused expert projections, a
+  single-graph speculative-decode step, and `torch.compile` with CUDA graphs.
 <br>
 
 <p align="center">
@@ -25,6 +30,25 @@
     <img src="https://img.youtube.com/vi/SVlBpuWcJEI/maxresdefault.jpg" width="100%">
   </a>
 </p>
+
+## 📊 Performance
+
+Measured end-to-end with `scripts/infer.py` on a single RTX PRO 6000, over a full
+PhysicalAI-AV clip (117 timed windows, one trajectory sample per step, sampled
+decoding). Every stage contributes to the speedup, and minADE improves on both models.
+
+| Model | Config | minADE ↓ | Latency (median / window) | Speedup |
+|---|---|---|---|---|
+| Alpamayo 1.5 | stock | 2.311 | 920 ms | 1.0× |
+| Alpamayo 1.5 | **FlashDrive** | **2.060** | **198 ms** | **4.6×** |
+| Alpamayo 1 (R1) | stock | 1.913 | 824 ms | 1.0× |
+| Alpamayo 1 (R1) | **FlashDrive** | **1.850** | **211 ms** | **3.9×** |
+
+On other consumer-grade GPU devices, FlashDrive reaches speedups of up to 5.7×.
+
+<div align="center">
+  <img src="assets/cross_device.png" alt="FlashDrive v.s. Alpamayo 1.5" width="100%">
+</div>
 
 ## 🚀 Quick Start
 
@@ -101,27 +125,6 @@ pred_xyz, pred_rot = model.sample_trajectories_streaming(data)
 The first call per stream only prefills the KV cache and returns `(None, None)`;
 every later window returns trajectories. See `scripts/infer.py` for building
 `data` from a PhysicalAI-AV clip.
-
-### 📊 Performance
-
-Measured end-to-end with `scripts/infer.py` on a single RTX PRO 6000, over a full
-PhysicalAI-AV clip (117 timed windows, one trajectory sample per step, sampled
-decoding). Every stage of the pipeline contributes to the overall speedup; no
-single optimization would have been sufficient on its own — and minADE improves
-on both models.
-
-| Model | Config | minADE ↓ | Latency (median / window) | Speedup |
-|---|---|---|---|---|
-| Alpamayo 1.5 | stock | 2.311 | 920 ms | 1.0× |
-| Alpamayo 1.5 | **FlashDrive** | **2.060** | **198 ms** | **4.6×** |
-| Alpamayo 1 (R1) | stock | 1.913 | 824 ms | 1.0× |
-| Alpamayo 1 (R1) | **FlashDrive** | **1.850** | **211 ms** | **3.9×** |
-
-On other consumer-grade GPU devices, FlashDrive can achieve higher speedup up to 5.7x.
-
-<div align="center">
-  <img src="assets/cross_device.png" alt="FlashDrive v.s. Alpamayo 1.5" width="100%">
-</div>
 
 ## 📝 Citation
 
