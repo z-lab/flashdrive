@@ -28,12 +28,12 @@ Measured end-to-end with `scripts/infer.py` on a single RTX PRO 6000, over a ful
 PhysicalAI-AV clip (117 timed windows, one trajectory sample per step, sampled
 decoding). Every stage contributes to the speedup, and minADE improves on both models.
 
-| Model | Config | minADE ↓ | Latency (median / window) | Speedup |
-|---|---|---|---|---|
-| Alpamayo 1.5 | stock | 2.311 | 920 ms | 1.0× |
-| Alpamayo 1.5 | **FlashDrive** | **2.060** | **198 ms** | **4.6×** |
-| Alpamayo 1 (R1) | stock | 1.913 | 824 ms | 1.0× |
-| Alpamayo 1 (R1) | **FlashDrive** | **1.850** | **211 ms** | **3.9×** |
+| Model | minADE ↓ | Latency (median / window) | Speedup |
+|---|---|---|---|
+| Alpamayo 1.5 | 2.311 | 920 ms | 1.0× |
+| Alpamayo 1.5 + **FlashDrive** | **2.060** | **198 ms** | **4.6×** |
+| Alpamayo 1 (R1) | 1.913 | 824 ms | 1.0× |
+| Alpamayo 1 (R1) + **FlashDrive** | **1.850** | **211 ms** | **3.9×** |
 
 On other consumer-grade GPU devices, FlashDrive reaches speedups of up to 5.7×.
 
