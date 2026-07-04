@@ -20,6 +20,8 @@ Each mixin lives in its own module:
 * :class:`flashdrive.fusion.ExpertFusionMixin` — expert projection fusion
 """
 
+import logging
+
 import torch
 from alpamayo1_5.models.alpamayo1_5 import Alpamayo1_5
 from alpamayo_r1.models.alpamayo_r1 import AlpamayoR1
@@ -31,6 +33,10 @@ from flashdrive.dflash import DFlashMixin
 from flashdrive.fusion import ExpertFusionMixin
 from flashdrive.quantization import ParoQuantMixin
 from flashdrive.streaming import StreamingMixin
+
+# Library convention: attach a no-op handler so importing FlashDrive never emits
+# logs unless the application configures logging itself.
+logging.getLogger(__name__).addHandler(logging.NullHandler())
 
 
 class FlashDriveMixin(
@@ -96,22 +102,15 @@ def from_pretrained(
     model_cls = resolve_model_class(base_model_path)
     extended_vision_ranges = _EXTENDED_VISION_RANGES[model_cls]
 
-    # FlashDrive runs entirely on sdpa; configure it end to end here so nothing
-    # needs flash-attn. Three coupled settings:
-    #  1. Declare sdpa support on the alpamayo wrapper — it advertises flash-attn
-    #     but not sdpa, though it delegates to sdpa-capable submodels (Qwen3-VL,
-    #     the Qwen3 expert), so the load fails transformers' support gate without.
-    #  2. Load with sdpa (both the alpamayo-custom ``attn_implementation`` and the
-    #     transformers ``_attn_implementation``) so the checkpoint's default
-    #     flash_attention_2 is never built.
-    #  3. Set the language model to sdpa so create_causal_mask builds sdpa-shaped
-    #     masks for the DFlash block verify.
+    # FlashDrive runs entirely on sdpa, so nothing needs flash-attn. The alpamayo
+    # loader builds the VLM (and its sdpa-capable submodels) from the custom
+    # ``attn_implementation``, while transformers' load gate reads the standard
+    # ``_attn_implementation`` and requires ``_supports_sdpa`` — the wrapper
+    # advertises flash-attn but not sdpa despite delegating to sdpa submodels.
     model_cls._supports_sdpa = True
     config = model_cls.config_class.from_pretrained(base_model_path)
-    config.attn_implementation = "sdpa"
-    config._attn_implementation = "sdpa"
+    config.attn_implementation = config._attn_implementation = "sdpa"
     model = model_cls.from_pretrained(base_model_path, config=config, dtype=torch.bfloat16)
-    model.vlm.model.language_model.config._attn_implementation = "sdpa"
     model = model.to(device).eval()
 
     model.__class__ = type(f"FlashDrive{model_cls.__name__}", (FlashDriveMixin, model_cls), {})
