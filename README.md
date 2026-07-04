@@ -53,7 +53,7 @@ python scripts/infer.py --model-path z-lab/Alpamayo-1.5-10B    # optimized
 python scripts/infer.py --model-path nvidia/Alpamayo-1.5-10B   # baseline
 ```
 
-A **z-lab** checkpoint runs the optimized stack; an **nvidia** checkpoint runs the original model. Swap in an R1 path (see [Models](#models)) for Alpamayo 1.
+A **z-lab** checkpoint runs the optimized stack; an **nvidia** checkpoint runs the original model.
 
 ### Library
 
@@ -78,7 +78,10 @@ All checkpoints are on the [Hugging Face collection](https://huggingface.co/coll
 | Alpamayo 1.5 | [z-lab/Alpamayo-1.5-10B](https://huggingface.co/z-lab/Alpamayo-1.5-10B) | [-PARO](https://huggingface.co/z-lab/Alpamayo-1.5-10B-PARO) | [-DFlash](https://huggingface.co/z-lab/Alpamayo-1.5-10B-DFlash) |
 | Alpamayo 1 (R1) | [z-lab/Alpamayo-R1-10B](https://huggingface.co/z-lab/Alpamayo-R1-10B) | [-PARO](https://huggingface.co/z-lab/Alpamayo-R1-10B-PARO) | [-DFlash](https://huggingface.co/z-lab/Alpamayo-R1-10B-DFlash) |
 
-The base repositories mirror NVIDIA's weights and inherit their
+## License
+
+FlashDrive's code is released under the [MIT License](LICENSE). The Alpamayo weights
+mirror NVIDIA's release and remain under its
 [non-commercial license](https://huggingface.co/nvidia/Alpamayo-1.5-10B/blob/main/LICENSE).
 
 ## Citation
