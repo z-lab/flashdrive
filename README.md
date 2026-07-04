@@ -32,9 +32,11 @@ On other consumer-grade GPU devices, FlashDrive reaches speedups of up to 5.7×.
 
 ### Installation
 
-Install with [uv](https://docs.astral.sh/uv/) — targets CUDA 12.8, Python 3.12, and any NVIDIA GPU with compute capability 8.0+:
+Clone the repo and install with [uv](https://docs.astral.sh/uv/) (CUDA 12.8, Python 3.12, NVIDIA GPU with compute capability 8.0+):
 
 ```bash
+git clone https://github.com/z-lab/flashdrive && cd flashdrive
+
 uv venv --python 3.12
 source .venv/bin/activate
 
@@ -42,9 +44,11 @@ uv sync
 uv pip install --no-build-isolation flash-attn
 ```
 
-`uv sync` pulls everything (including the `paroquant` rotation kernel, JIT-built on first use); only `flash-attn` needs the out-of-band step.
+`uv sync` pulls everything, including the `paroquant` rotation kernel (JIT-built on first use); `flash-attn` installs separately because it needs `--no-build-isolation`.
 
 ### Inference
+
+Benchmark a PhysicalAI-AV clip — reports minADE and per-window latency:
 
 ```bash
 python scripts/infer.py --model-path z-lab/Alpamayo-1.5-10B    # optimized FlashDrive
