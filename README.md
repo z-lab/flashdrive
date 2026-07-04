@@ -27,8 +27,6 @@ models.
 | Alpamayo 1 (R1) | 1.838 | 826 ms | 1.0× |
 | Alpamayo 1 (R1) + **FlashDrive** | **1.662** | **194 ms** | **4.3×** |
 
-On other consumer-grade GPU devices, FlashDrive reaches speedups of up to 5.7×.
-
 ## Quick Start
 
 ### Installation
