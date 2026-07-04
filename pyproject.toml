@@ -25,6 +25,9 @@ dependencies = [
   "paroquant==0.1.15",
 ]
 
+[project.urls]
+Repository = "https://github.com/z-lab/flashdrive"
+
 [build-system]
 requires = ["setuptools>=75.0"]
 build-backend = "setuptools.build_meta"

@@ -6,7 +6,7 @@
 [![Blog](https://img.shields.io/badge/Blog-FlashDrive-blue)](https://z-lab.ai/projects/flashdrive/)
 [![Models](https://img.shields.io/badge/%F0%9F%A4%97-Models-yellow)](https://huggingface.co/collections/z-lab/flashdrive)
 
-**FlashDrive** accelerates [Alpamayo 1.5](https://huggingface.co/nvidia/Alpamayo-1.5-10B) and [Alpamayo 1](https://huggingface.co/nvidia/Alpamayo-R1-10B) — NVIDIA's 10B-parameter vision-language-action models for autonomous driving — by **4.6× with no loss in accuracy**, through algorithm-system co-design of five techniques, none sufficient alone:
+**FlashDrive** accelerates [Alpamayo 1.5](https://huggingface.co/nvidia/Alpamayo-1.5-10B) and [Alpamayo 1](https://huggingface.co/nvidia/Alpamayo-R1-10B) — NVIDIA's 10B-parameter vision-language-action models for autonomous driving — by **4.1× with no loss in accuracy**, through algorithm-system co-design of five techniques, none sufficient alone:
 
 - **Streaming inference** — reuse each frame's KV cache across windows, so a new window only prefills its latest frames.
 - **Speculative reasoning** ([DFlash](https://github.com/z-lab/dflash)) — a block-diffusion draft proposes 8-token blocks that the target verifies in one forward, preserving its output distribution.
@@ -21,10 +21,10 @@ clip (117 windows, one trajectory sample per step). minADE improves on both mode
 
 | Model | minADE ↓ | Latency (median / window) | Speedup |
 |---|---|---|---|
-| Alpamayo 1.5 | 2.311 | 920 ms | 1.0× |
-| Alpamayo 1.5 + **FlashDrive** | **2.060** | **198 ms** | **4.6×** |
-| Alpamayo 1 (R1) | 1.913 | 824 ms | 1.0× |
-| Alpamayo 1 (R1) + **FlashDrive** | **1.850** | **211 ms** | **3.9×** |
+| Alpamayo 1.5 | 2.144 | 813 ms | 1.0× |
+| Alpamayo 1.5 + **FlashDrive** | **1.864** | **198 ms** | **4.1×** |
+| Alpamayo 1 (R1) | 2.002 | 796 ms | 1.0× |
+| Alpamayo 1 (R1) + **FlashDrive** | **1.994** | **206 ms** | **3.9×** |
 
 On other consumer-grade GPU devices, FlashDrive reaches speedups of up to 5.7×.
 

@@ -75,8 +75,6 @@ class FlashDriveBaseMixin:
             output_ids.shape[1] - 1,
         )
 
-    # =========================== Compiled primitives ===========================
-
     def _embed_tokens_with_images(
         self, input_ids: torch.Tensor, image_embeds: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -91,6 +89,8 @@ class FlashDriveBaseMixin:
         )
         inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
         return inputs_embeds, image_mask
+
+    # =========================== Compiled primitives ===========================
 
     def _encode(
         self,
