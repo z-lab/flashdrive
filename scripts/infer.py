@@ -2,7 +2,7 @@
 
 The checkpoint org selects the mode: z-lab checkpoints run the optimized FlashDrive
 stack (streaming + DFlash + W4A8 + expert fusion + action caching + compile), while
-upstream (nvidia) checkpoints run the stock model, for before/after timing. The
+upstream (nvidia) checkpoints run the original model, for before/after timing. The
 Alpamayo release (1 vs 1.5) is resolved from the checkpoint's config.
 """
 
@@ -21,7 +21,7 @@ import physical_ai_av
 import torch
 
 # Importing flashdrive also applies, as a side effect, the torch 2.9 Conv3D->Linear
-# fix (in flashdrive._backbone) that the stock baseline path relies on too.
+# fix (in flashdrive._backbone) that the original-model path relies on too.
 import flashdrive
 from flashdrive.streaming import convert_to_streaming_window
 
@@ -41,22 +41,25 @@ CACHE_STEPS = [3, 4, 5, 6]
 
 
 def load_helper(model_path: str) -> ModuleType:
-    """Import the ``helper`` module of the checkpoint's Alpamayo package.
-
-    The package is derived from the model class that :func:`resolve_model_class`
-    reads out of the checkpoint's config -- no name conventions involved.
-    """
+    """Import the ``helper`` module of the checkpoint's Alpamayo package
+    (resolved from the checkpoint's config, not from the path)."""
     package = flashdrive.resolve_model_class(model_path).__module__.split(".")[0]
     return importlib.import_module(f"{package}.helper")
 
 
 def create_inputs(
-    helper: ModuleType, args: argparse.Namespace, processor: Any, streaming: bool
+    helper: ModuleType,
+    processor: Any,
+    num_steps: int,
+    clip_id: str,
+    t0_us: int,
+    time_step_us: int,
+    streaming: bool,
 ) -> list[dict]:
     """Build per-window model inputs (up front, so data loading stays out of the timed loop).
 
     Optimized (streaming) runs keep window 0 as the full 16-frame prefill and convert
-    windows 1+ to the 4-frame streaming form; the stock baseline uses full windows.
+    windows 1+ to the 4-frame streaming form; the original model uses full windows.
     """
     package = helper.__name__.rsplit(".", 1)[0]
     load_dataset = importlib.import_module(
@@ -71,15 +74,13 @@ def create_inputs(
 
     ego_keys = ("ego_history_xyz", "ego_history_rot", "ego_future_xyz", "ego_future_rot")
     inputs_list = []
-    for window_idx in range(args.num_steps):
-        t0 = args.t0_us + window_idx * args.time_step_us
-        data = load_dataset(args.clip_id, t0_us=t0, num_frames=4, avdi=avdi)
+    for window_idx in range(num_steps):
+        t0 = t0_us + window_idx * time_step_us
+        data = load_dataset(clip_id, t0_us=t0, num_frames=4, avdi=avdi)
         frames = data["image_frames"].flatten(0, 1)  # (4, 4, C, H, W) -> (16, C, H, W)
 
-        if camera_conditioned:
-            messages = helper.create_message(frames, camera_indices=data["camera_indices"])
-        else:
-            messages = helper.create_message(frames)
+        camera_kwargs = {"camera_indices": data["camera_indices"]} if camera_conditioned else {}
+        messages = helper.create_message(frames, **camera_kwargs)
 
         inputs = processor.apply_chat_template(
             messages,
@@ -108,7 +109,11 @@ def compute_min_ade(gt_future_xyz: torch.Tensor, pred_xyz: torch.Tensor) -> tupl
 
 
 def make_sample_fn(
-    helper: ModuleType, model: torch.nn.Module, optimized: bool, args: argparse.Namespace
+    helper: ModuleType,
+    model: torch.nn.Module,
+    optimized: bool,
+    device: str,
+    num_traj_samples: int,
 ) -> Callable[[dict], tuple]:
     """Bind the per-run rollout once: mode, sampling kwargs, and device shipping.
 
@@ -129,8 +134,8 @@ def make_sample_fn(
         rollout = model.sample_trajectories_from_data_with_vlm_rollout
 
     def sample(model_inputs: dict) -> tuple:
-        data = helper.to_device(model_inputs, args.device)
-        return rollout(data=data, num_traj_samples=args.num_traj_samples, return_extra=True)
+        data = helper.to_device(model_inputs, device)
+        return rollout(data=data, num_traj_samples=num_traj_samples, return_extra=True)
 
     return sample
 
@@ -182,9 +187,7 @@ def main() -> None:
     parser.add_argument(
         "--model-path",
         default="z-lab/Alpamayo-1.5-10B",
-        help="Base checkpoint. A z-lab checkpoint runs optimized FlashDrive; an upstream "
-        "(nvidia) checkpoint runs the stock model. The Alpamayo release is resolved from "
-        "the checkpoint's config; -PARO/-DFlash are derived from the base by suffix.",
+        help="Base checkpoint. z-lab runs optimized FlashDrive; nvidia runs the original model.",
     )
     parser.add_argument("--num-steps", type=int, default=120, help="Total windows to run.")
     parser.add_argument(
@@ -214,10 +217,18 @@ def main() -> None:
     model = flashdrive.from_pretrained(args.model_path, device=args.device)
     optimized = isinstance(model, flashdrive.FlashDriveMixin)
     processor = helper.get_processor(model.tokenizer)
-    sample = make_sample_fn(helper, model, optimized, args)
+    sample = make_sample_fn(helper, model, optimized, args.device, args.num_traj_samples)
 
     logger.info("Loading inputs...")
-    all_inputs = create_inputs(helper, args, processor, streaming=optimized)
+    all_inputs = create_inputs(
+        helper,
+        processor,
+        args.num_steps,
+        args.clip_id,
+        args.t0_us,
+        args.time_step_us,
+        streaming=optimized,
+    )
     run_benchmark(sample, all_inputs, args.warmup_steps)
 
 

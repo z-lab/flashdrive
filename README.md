@@ -64,7 +64,7 @@ model = flashdrive.from_pretrained("z-lab/Alpamayo-1.5-10B")
 pred_xyz, pred_rot = model.sample_trajectories_streaming(data)
 ```
 
-The first call per stream only prefills the KV cache and returns `(None, None)`; every later window returns trajectories. See `scripts/infer.py` for building `data` from a PhysicalAI-AV clip.
+The first call per stream only prefills the KV cache and returns `(None, None)`; every later window returns trajectories. Passing an upstream `nvidia/...` checkpoint to `flashdrive.from_pretrained` loads the original model instead. See `scripts/infer.py` for building `data` from a PhysicalAI-AV clip.
 
 ## Models
 

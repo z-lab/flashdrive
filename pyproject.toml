@@ -32,7 +32,10 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 include = ["flashdrive*"]
 
-[project.optional-dependencies]
+[tool.setuptools.package-data]
+flashdrive = ["py.typed"]
+
+[dependency-groups]
 dev = [
   "ruff>=0.9.0",
 ]
@@ -52,8 +55,8 @@ line-length = 100
 
 [tool.ruff.lint]
 # pyflakes (F) + import sorting (I) + default pycodestyle (E4/E7/E9)
-# + logging best practices (LOG, G).
-select = ["E4", "E7", "E9", "F", "I", "LOG", "G"]
+# + bugbear (B) + pyupgrade (UP) + logging best practices (LOG, G).
+select = ["E4", "E7", "E9", "F", "I", "B", "UP", "LOG", "G"]
 
 [tool.ruff.format]
 # Defaults: double quotes, line-length from [tool.ruff].
