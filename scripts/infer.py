@@ -188,9 +188,9 @@ def build_model(args: argparse.Namespace) -> torch.nn.Module:
         # call; the -PARO/-DFlash checkpoints are derived from the base by suffix.
         return flashdrive.from_pretrained(args.model_path, device=args.device)
 
-    model_cls = flashdrive.resolve_model_class(args.model_path)
-    model = model_cls.from_pretrained(args.model_path, dtype=torch.bfloat16)
-    return model.to(args.device).eval()
+    # Stock baseline: the same sdpa backbone without the FlashDrive stack (so it
+    # also runs without flash-attn, and the before/after delta is purely FlashDrive).
+    return flashdrive.load_backbone(args.model_path).to(args.device).eval()
 
 
 def main() -> None:

@@ -85,6 +85,23 @@ def resolve_model_class(model_path: str) -> type:
     return model_classes[model_type]
 
 
+def load_backbone(base_model_path: str) -> torch.nn.Module:
+    """Load a base Alpamayo model configured for sdpa, without the FlashDrive stack.
+
+    Shared by :func:`from_pretrained` (which patches on top) and the stock baseline.
+    FlashDrive runs entirely on sdpa, so nothing needs flash-attn. The alpamayo
+    loader builds the VLM (and its sdpa-capable submodels) from the custom
+    ``attn_implementation``, while transformers' load gate reads the standard
+    ``_attn_implementation`` and requires ``_supports_sdpa`` — the wrapper advertises
+    flash-attn but not sdpa despite delegating to sdpa submodels.
+    """
+    model_cls = resolve_model_class(base_model_path)
+    model_cls._supports_sdpa = True
+    config = model_cls.config_class.from_pretrained(base_model_path)
+    config.attn_implementation = config._attn_implementation = "sdpa"
+    return model_cls.from_pretrained(base_model_path, config=config, dtype=torch.bfloat16)
+
+
 def from_pretrained(
     base_model_path: str,
     device: str = "cuda",
@@ -94,33 +111,23 @@ def from_pretrained(
 
     The model class is resolved from the checkpoint's ``model_type``; the quantized
     and draft checkpoints are derived from the base by suffix (``-PARO`` /
-    ``-DFlash``). Mixes the FlashDrive rollout onto the model, patches the backbone
-    modules, quantizes the language model (W4A8), fuses the action expert's
-    projections, and attaches the DFlash draft model. ``torch_compile`` fixes the
-    compile mode for the rollout's primitives (``None`` = eager, e.g. for probing).
+    ``-DFlash``). Loads the sdpa backbone, mixes the FlashDrive rollout onto it,
+    patches the backbone modules, quantizes the language model (W4A8), fuses the
+    action expert's projections, and attaches the DFlash draft model.
+    ``torch_compile`` fixes the compile mode for the rollout's primitives
+    (``None`` = eager, e.g. for probing).
     """
     model_cls = resolve_model_class(base_model_path)
-    extended_vision_ranges = _EXTENDED_VISION_RANGES[model_cls]
-
-    # FlashDrive runs entirely on sdpa, so nothing needs flash-attn. The alpamayo
-    # loader builds the VLM (and its sdpa-capable submodels) from the custom
-    # ``attn_implementation``, while transformers' load gate reads the standard
-    # ``_attn_implementation`` and requires ``_supports_sdpa`` — the wrapper
-    # advertises flash-attn but not sdpa despite delegating to sdpa submodels.
-    model_cls._supports_sdpa = True
-    config = model_cls.config_class.from_pretrained(base_model_path)
-    config.attn_implementation = config._attn_implementation = "sdpa"
-    model = model_cls.from_pretrained(base_model_path, config=config, dtype=torch.bfloat16)
-    model = model.to(device).eval()
+    model = load_backbone(base_model_path).to(device).eval()
 
     model.__class__ = type(f"FlashDrive{model_cls.__name__}", (FlashDriveMixin, model_cls), {})
     model.setup_rollout()
     model.setup_torch_compile(torch_compile)
-    model.setup_streaming(extended_vision_ranges=extended_vision_ranges)
+    model.setup_streaming(extended_vision_ranges=_EXTENDED_VISION_RANGES[model_cls])
     model.setup_paroquant(f"{base_model_path}-PARO")
     model.setup_expert_fusion()
     model.setup_dflash(f"{base_model_path}-DFlash")
     return model
 
 
-__all__ = ["from_pretrained", "resolve_model_class"]
+__all__ = ["from_pretrained", "load_backbone", "resolve_model_class"]
