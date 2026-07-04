@@ -6,13 +6,13 @@
 [![Blog](https://img.shields.io/badge/Blog-FlashDrive-blue)](https://z-lab.ai/projects/flashdrive/)
 [![Models](https://img.shields.io/badge/%F0%9F%A4%97-Models-yellow)](https://huggingface.co/collections/z-lab/flashdrive)
 
-**FlashDrive** accelerates [Alpamayo 1.5](https://huggingface.co/nvidia/Alpamayo-1.5-10B) and [Alpamayo 1](https://huggingface.co/nvidia/Alpamayo-R1-10B) — NVIDIA's 10B-parameter vision-language-action models for autonomous driving — by **4.6× with no loss in accuracy**, through algorithm-system co-design of five techniques, none sufficient on its own:
+**FlashDrive** accelerates [Alpamayo 1.5](https://huggingface.co/nvidia/Alpamayo-1.5-10B) and [Alpamayo 1](https://huggingface.co/nvidia/Alpamayo-R1-10B) — NVIDIA's 10B-parameter vision-language-action models for autonomous driving — by **4.6× with no loss in accuracy**, through algorithm-system co-design of five techniques, none sufficient alone:
 
 - **Streaming inference** — reuse each frame's KV cache across windows, so a new window only prefills its latest frames.
 - **Speculative reasoning** ([DFlash](https://github.com/z-lab/dflash)) — a block-diffusion draft proposes 8-token blocks that the target verifies in one forward, preserving its output distribution.
 - **W4A8 quantization** ([ParoQuant](https://github.com/z-lab/paroquant)) — pairwise-rotation INT4 weights and INT8 activations via vLLM's Marlin kernels; the action expert stays bf16.
-- **Adaptive action caching** — reuse the predicted velocity on cached diffusion steps to skip action-expert forwards.
-- **System optimizations** — static KV cache, fused expert projections, a single-graph speculative-decode step, and `torch.compile` with CUDA graphs.
+- **Adaptive action caching** — reuse the predicted velocity on select diffusion steps to skip action-expert forwards.
+- **System optimizations** — static KV cache, fused expert projections, and `torch.compile` with CUDA graphs over the full decode loop.
 
 ## Performance
 
