@@ -76,15 +76,15 @@ python scripts/infer.py
 
 Baseline / stock model (upstream org):
 ```bash
-python scripts/infer.py --model_path nvidia/Alpamayo-1.5-10B
+python scripts/infer.py --model-path nvidia/Alpamayo-1.5-10B
 ```
 
 Run Alpamayo 1 (R1) by pointing at its checkpoint (z-lab = optimized, nvidia = stock):
 ```bash
-python scripts/infer.py --model_path z-lab/Alpamayo-R1-10B
+python scripts/infer.py --model-path z-lab/Alpamayo-R1-10B
 ```
 
-`--model_path` is the base checkpoint (default `z-lab/Alpamayo-1.5-10B`); the W4A8
+`--model-path` is the base checkpoint (default `z-lab/Alpamayo-1.5-10B`); the W4A8
 (`-PARO`) and DFlash (`-DFlash`) variants are derived from it by suffix.
 
 ### Library

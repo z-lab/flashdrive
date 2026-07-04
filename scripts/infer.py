@@ -192,33 +192,33 @@ def build_model(args: argparse.Namespace) -> torch.nn.Module:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--model_path",
+        "--model-path",
         default="z-lab/Alpamayo-1.5-10B",
         help="Base checkpoint. A z-lab checkpoint runs optimized FlashDrive; an upstream "
         "(nvidia) checkpoint runs the stock model. The Alpamayo release is resolved from "
         "the checkpoint's config; -PARO/-DFlash are derived from the base by suffix.",
     )
-    parser.add_argument("--num_steps", type=int, default=120, help="Total windows to run.")
+    parser.add_argument("--num-steps", type=int, default=120, help="Total windows to run.")
     parser.add_argument(
-        "--warmup_steps",
+        "--warmup-steps",
         type=int,
         default=3,
         help="Initial windows excluded from the metrics. Must be >= 1 on optimized runs: "
         "window 0 only prefills the streaming cache and returns no trajectories.",
     )
     parser.add_argument(
-        "--num_traj_samples",
+        "--num-traj-samples",
         type=int,
         default=1,
         help="Number of trajectory samples to draw per step.",
     )
     parser.add_argument(
-        "--clip_id",
+        "--clip-id",
         default="87147a1b-3eef-4c25-94d2-ec7718a49a7a",
         help="PhysicalAI-AV clip to evaluate.",
     )
-    parser.add_argument("--t0_us", type=int, default=1_700_000, help="Clip start time (us).")
-    parser.add_argument("--time_step_us", type=int, default=100_000, help="Window stride (us).")
+    parser.add_argument("--t0-us", type=int, default=1_700_000, help="Clip start time (us).")
+    parser.add_argument("--time-step-us", type=int, default=100_000, help="Window stride (us).")
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
 
