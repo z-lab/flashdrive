@@ -109,9 +109,12 @@ def from_pretrained(
 
     # Load with sdpa so the checkpoint's default flash_attention_2 never gets
     # built — FlashDrive runs entirely on sdpa (see setup_rollout), so flash-attn
-    # is not needed at all. The config carries a custom ``attn_implementation``
-    # attribute the alpamayo loader reads, so set both it and the transformers
-    # one before constructing the model.
+    # is not needed at all. The alpamayo wrapper advertises flash-attn but not
+    # sdpa support, though it delegates to sdpa-capable submodels (Qwen3-VL, the
+    # Qwen3 expert); declare it so the load passes transformers' support gate.
+    # The config carries a custom ``attn_implementation`` attribute the alpamayo
+    # loader reads, so set both it and the transformers one.
+    model_cls._supports_sdpa = True
     config = model_cls.config_class.from_pretrained(base_model_path)
     config.attn_implementation = "sdpa"
     config._attn_implementation = "sdpa"
