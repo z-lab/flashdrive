@@ -21,15 +21,8 @@
   steps, skipping action-expert forwards.
 - **System optimizations** — a static KV cache, fused expert projections, a
   single-graph speculative-decode step, and `torch.compile` with CUDA graphs.
-<br>
 
-<p align="center">
-  <a href="https://youtu.be/SVlBpuWcJEI">
-    <img src="https://img.youtube.com/vi/SVlBpuWcJEI/maxresdefault.jpg" width="100%">
-  </a>
-</p>
-
-## 📊 Performance
+## Performance
 
 Measured end-to-end with `scripts/infer.py` on a single RTX PRO 6000, over a full
 PhysicalAI-AV clip (117 timed windows, one trajectory sample per step, sampled
@@ -44,13 +37,9 @@ decoding). Every stage contributes to the speedup, and minADE improves on both m
 
 On other consumer-grade GPU devices, FlashDrive reaches speedups of up to 5.7×.
 
-<div align="center">
-  <img src="assets/cross_device.png" alt="FlashDrive v.s. Alpamayo 1.5" width="100%">
-</div>
+## Quick Start
 
-## 🚀 Quick Start
-
-### ⚙️ Supported Configuration
+### Requirements
 
 | | |
 |---|---|
@@ -61,7 +50,7 @@ On other consumer-grade GPU devices, FlashDrive reaches speedups of up to 5.7×.
 
 The install targets **CUDA 12.8**, which works on Jetson Thor, RTX 30/40 series, RTX PRO 6000, and Blackwell.
 
-### 🔧 Install with uv
+### Installation
 
 ```bash
 uv venv --python 3.12
@@ -74,7 +63,7 @@ uv pip install --no-build-isolation flash-attn
 `uv sync` installs everything (including the `paroquant` rotation kernel, which
 JIT-builds on first use); only `flash-attn` needs the out-of-band step above.
 
-### 💻 Inference
+### Inference
 
 Two modes, selected by the checkpoint's org: a **z-lab** checkpoint runs optimized
 FlashDrive, while an upstream **nvidia** checkpoint runs the stock model (for
@@ -98,19 +87,7 @@ python scripts/infer.py --model_path z-lab/Alpamayo-R1-10B
 `--model_path` is the base checkpoint (default `z-lab/Alpamayo-1.5-10B`); the W4A8
 (`-PARO`) and DFlash (`-DFlash`) variants are derived from it by suffix.
 
-### 🤗 Checkpoints
-
-| Model | Base | W4A8 ([ParoQuant](https://github.com/z-lab/paroquant)) | Draft ([DFlash](https://github.com/z-lab/dflash)) |
-|---|---|---|---|
-| Alpamayo 1.5 | [z-lab/Alpamayo-1.5-10B](https://huggingface.co/z-lab/Alpamayo-1.5-10B) | [-PARO](https://huggingface.co/z-lab/Alpamayo-1.5-10B-PARO) | [-DFlash](https://huggingface.co/z-lab/Alpamayo-1.5-10B-DFlash) |
-| Alpamayo 1 (R1) | [z-lab/Alpamayo-R1-10B](https://huggingface.co/z-lab/Alpamayo-R1-10B) | [-PARO](https://huggingface.co/z-lab/Alpamayo-R1-10B-PARO) | [-DFlash](https://huggingface.co/z-lab/Alpamayo-R1-10B-DFlash) |
-
-The base repositories mirror NVIDIA's weights (and inherit their
-[non-commercial license](https://huggingface.co/nvidia/Alpamayo-1.5-10B/blob/main/LICENSE));
-the companions hold the quantized language model and the speculative-decoding draft.
-Only the base path ever appears in code — everything else is derived.
-
-### 📦 Library use
+### Library
 
 ```python
 from flashdrive import load_flashdrive_model
@@ -124,7 +101,21 @@ The first call per stream only prefills the KV cache and returns `(None, None)`;
 every later window returns trajectories. See `scripts/infer.py` for building
 `data` from a PhysicalAI-AV clip.
 
-## 📝 Citation
+## Models
+
+All checkpoints are on the [Hugging Face collection](https://huggingface.co/collections/z-lab/flashdrive).
+`load_flashdrive_model` takes the **base** path; the W4A8 (`-PARO`) and DFlash
+(`-DFlash`) companions are derived from it by suffix and fetched automatically.
+
+| Model | Base | W4A8 ([ParoQuant](https://github.com/z-lab/paroquant)) | Draft ([DFlash](https://github.com/z-lab/dflash)) |
+|---|---|---|---|
+| Alpamayo 1.5 | [z-lab/Alpamayo-1.5-10B](https://huggingface.co/z-lab/Alpamayo-1.5-10B) | [-PARO](https://huggingface.co/z-lab/Alpamayo-1.5-10B-PARO) | [-DFlash](https://huggingface.co/z-lab/Alpamayo-1.5-10B-DFlash) |
+| Alpamayo 1 (R1) | [z-lab/Alpamayo-R1-10B](https://huggingface.co/z-lab/Alpamayo-R1-10B) | [-PARO](https://huggingface.co/z-lab/Alpamayo-R1-10B-PARO) | [-DFlash](https://huggingface.co/z-lab/Alpamayo-R1-10B-DFlash) |
+
+The base repositories mirror NVIDIA's weights and inherit their
+[non-commercial license](https://huggingface.co/nvidia/Alpamayo-1.5-10B/blob/main/LICENSE).
+
+## Citation
 
 ```bibtex
 @article{li2026flashdrive,
