@@ -24,9 +24,8 @@
 
 ## Performance
 
-Measured end-to-end with `scripts/infer.py` on a single RTX PRO 6000, over a full
-PhysicalAI-AV clip (117 timed windows, one trajectory sample per step, sampled
-decoding). Every stage contributes to the speedup, and minADE improves on both models.
+Measured with `scripts/infer.py` on a single RTX PRO 6000 over a full PhysicalAI-AV
+clip (117 windows, one trajectory sample per step). minADE improves on both models.
 
 | Model | minADE ↓ | Latency (median / window) | Speedup |
 |---|---|---|---|
@@ -39,18 +38,9 @@ On other consumer-grade GPU devices, FlashDrive reaches speedups of up to 5.7×.
 
 ## Quick Start
 
-### Requirements
-
-| | |
-|---|---|
-| **OS / Arch** | Linux x86_64 |
-| **Python** | 3.12 |
-| **CUDA / Driver** | CUDA 12.8, NVIDIA driver >= 580.x |
-| **GPU** | Any NVIDIA GPU with compute capability >= 8.0 |
-
-The install targets **CUDA 12.8**, which works on Jetson Thor, RTX 30/40 series, RTX PRO 6000, and Blackwell.
-
 ### Installation
+
+Install with [uv](https://docs.astral.sh/uv/) — targets CUDA 12.8, Python 3.12, and any NVIDIA GPU with compute capability 8.0+:
 
 ```bash
 uv venv --python 3.12
@@ -60,32 +50,17 @@ uv sync
 uv pip install --no-build-isolation flash-attn
 ```
 
-`uv sync` installs everything (including the `paroquant` rotation kernel, which
-JIT-builds on first use); only `flash-attn` needs the out-of-band step above.
+`uv sync` pulls everything (including the `paroquant` rotation kernel, JIT-built on first use); only `flash-attn` needs the out-of-band step.
 
 ### Inference
 
-Two modes, selected by the checkpoint's org: a **z-lab** checkpoint runs optimized
-FlashDrive, while an upstream **nvidia** checkpoint runs the stock model (for
-before/after timing). The Alpamayo release (1 vs 1.5) is resolved from the checkpoint's config.
-
-Optimized FlashDrive (Alpamayo 1.5, the default checkpoint):
 ```bash
-python scripts/infer.py
+python scripts/infer.py                                      # optimized FlashDrive (default: Alpamayo 1.5)
+python scripts/infer.py --model-path z-lab/Alpamayo-R1-10B   # Alpamayo 1 (R1)
+python scripts/infer.py --model-path nvidia/Alpamayo-1.5-10B # stock baseline, for before/after timing
 ```
 
-Baseline / stock model (upstream org):
-```bash
-python scripts/infer.py --model-path nvidia/Alpamayo-1.5-10B
-```
-
-Run Alpamayo 1 (R1) by pointing at its checkpoint (z-lab = optimized, nvidia = stock):
-```bash
-python scripts/infer.py --model-path z-lab/Alpamayo-R1-10B
-```
-
-`--model-path` is the base checkpoint (default `z-lab/Alpamayo-1.5-10B`); the W4A8
-(`-PARO`) and DFlash (`-DFlash`) variants are derived from it by suffix.
+A **z-lab** checkpoint runs the optimized stack; an **nvidia** checkpoint runs the stock model.
 
 ### Library
 
@@ -97,9 +72,7 @@ model = flashdrive.from_pretrained("z-lab/Alpamayo-1.5-10B")
 pred_xyz, pred_rot = model.sample_trajectories_streaming(data)
 ```
 
-The first call per stream only prefills the KV cache and returns `(None, None)`;
-every later window returns trajectories. See `scripts/infer.py` for building
-`data` from a PhysicalAI-AV clip.
+The first call per stream only prefills the KV cache and returns `(None, None)`; every later window returns trajectories. See `scripts/infer.py` for building `data` from a PhysicalAI-AV clip.
 
 ## Models
 
