@@ -14,9 +14,11 @@ dependencies = [
   "einops>=0.8.1",
   "numpy>=2.2.0",
   "torch==2.9.1",
-  "torchvision>=0.24.0",
   "transformers==4.57.1",
   "vllm==0.16.0",
+  # PhysicalAI-AV dataset interface, imported by scripts/infer.py.
+  "physical-ai-av>=0.2.0",
+  # Faster HF downloads, opt-in via HF_HUB_ENABLE_HF_TRANSFER=1 (not imported).
   "hf_transfer==0.1.9",
   # Rotation CUDA kernel for W4A8 (registers torch.ops.rotation.rotate, JIT-built
   # on first use). Pure-Python wheel, so it installs via uv sync.

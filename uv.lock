@@ -709,8 +709,8 @@ dependencies = [
     { name = "hf-transfer" },
     { name = "numpy" },
     { name = "paroquant" },
+    { name = "physical-ai-av" },
     { name = "torch" },
-    { name = "torchvision" },
     { name = "transformers" },
     { name = "vllm" },
 ]
@@ -728,9 +728,9 @@ requires-dist = [
     { name = "hf-transfer", specifier = "==0.1.9" },
     { name = "numpy", specifier = ">=2.2.0" },
     { name = "paroquant", specifier = "==0.1.15" },
+    { name = "physical-ai-av", specifier = ">=0.2.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.9.0" },
     { name = "torch", specifier = "==2.9.1" },
-    { name = "torchvision", specifier = ">=0.24.0" },
     { name = "transformers", specifier = "==4.57.1" },
     { name = "vllm", specifier = "==0.16.0" },
 ]
