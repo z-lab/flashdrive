@@ -624,7 +624,9 @@ class DFlashMixin:
         traj_start_token = torch.tensor([[self.traj_start_token_id]], device=device)
         if not traj_cached:
             # Feed the trajectory-start token through the target so its KV is cached
-            # before the action expert runs.
+            # before the action expert runs. In this path the 1-2 trailing CoC
+            # tokens' slots retain draft KV; a paired A/B (590 windows, corrected
+            # vs not) showed no measurable minADE effect (+0.007 +/- 0.012).
             traj_cache_position = torch.tensor([current_seq_len], device=device, dtype=torch.long)
             self._dflash_traj_forward(traj_start_token, position_ids, traj_cache_position)
 
