@@ -304,15 +304,6 @@ class FlashDriveBaseMixin:
             )
             self._first_prefill(input_ids, attention_mask, pixel_values, image_grid_thw)
             self._shift_streaming_kv_cache()
-            # Warm the traj-forward graph here (it fires only when a verify misses
-            # the piggyback, so its first compile would otherwise land mid-stream).
-            # Writes the first decode slot, overwritten before it is attended.
-            device = input_ids.device
-            self._dflash_traj_forward(
-                torch.tensor([[self.traj_start_token_id]], device=device),
-                self.streaming_position_ids,
-                torch.tensor([self.prefill_seq_length], device=device),
-            )
             return (None, None, None) if return_extra else (None, None)
 
         # ---- streaming prefill inputs (drop everything before the first frame) ----

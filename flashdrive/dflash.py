@@ -602,6 +602,15 @@ class DFlashMixin:
         )
         dflash_output_ids[:, :num_input_tokens] = self.tokenizer.pad_token_id
 
+        traj_start_token = torch.tensor([[self.traj_start_token_id]], device=device)
+        if not self.has_compiled_step("dflash_traj_forward"):
+            # Compile the conditionally-fired traj forward with the rest of this
+            # first window's graphs; its first fire must never compile mid-stream.
+            # Writes the first decode slot, which the verify below overwrites.
+            self._dflash_traj_forward(
+                traj_start_token, position_ids, torch.tensor([num_input_tokens], device=device)
+            )
+
         first_token = sample_tokens(logits.unsqueeze(1), self._dflash_traj_mask, temperature, top_p)
         dflash_output_ids[:, num_input_tokens : num_input_tokens + 1] = first_token
 
@@ -615,7 +624,6 @@ class DFlashMixin:
             top_p=top_p,
         )
 
-        traj_start_token = torch.tensor([[self.traj_start_token_id]], device=device)
         if not traj_cached:
             # Feed the trajectory-start token through the target so its KV is cached
             # before the action expert runs.
