@@ -304,10 +304,9 @@ class FlashDriveBaseMixin:
             )
             self._first_prefill(input_ids, attention_mask, pixel_values, image_grid_thw)
             self._shift_streaming_kv_cache()
-            # Warm the conditionally-fired traj-forward graph while this window is
-            # already the stream's (unmeasured) warm phase, so its first compile
-            # never lands mid-stream. It writes the first decode slot, which the
-            # next window's first verify overwrites before anything attends it.
+            # Warm the traj-forward graph here (it fires only when a verify misses
+            # the piggyback, so its first compile would otherwise land mid-stream).
+            # Writes the first decode slot, overwritten before it is attended.
             device = input_ids.device
             self._dflash_traj_forward(
                 torch.tensor([[self.traj_start_token_id]], device=device),

@@ -355,10 +355,8 @@ class DFlashMixin:
     ) -> None:
         """Run the 1-token trajectory-start step through the target, for its KV only.
 
-        Fires only when the verify did not piggyback the traj token's KV (~5-30%
-        of windows). The driver warms it during the prefill-only first window: a
-        conditionally-fired compiled primitive must never pay its first compile
-        mid-stream (a ~15 s stall).
+        Fires only when the verify missed the traj-KV piggyback; the driver warms
+        it in the first window so its compile never lands mid-stream.
         """
 
         def traj_forward_fn(b: dict[str, Any]) -> torch.Tensor:
@@ -624,9 +622,8 @@ class DFlashMixin:
         traj_start_token = torch.tensor([[self.traj_start_token_id]], device=device)
         if not traj_cached:
             # Feed the trajectory-start token through the target so its KV is cached
-            # before the action expert runs. In this path the 1-2 trailing CoC
-            # tokens' slots retain draft KV; a paired A/B (590 windows, corrected
-            # vs not) showed no measurable minADE effect (+0.007 +/- 0.012).
+            # before the action expert runs. Trailing CoC slots may retain draft KV
+            # here; measured to have no minADE effect (PR #7).
             traj_cache_position = torch.tensor([current_seq_len], device=device, dtype=torch.long)
             self._dflash_traj_forward(traj_start_token, position_ids, traj_cache_position)
 
