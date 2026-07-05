@@ -606,7 +606,10 @@ class DFlashMixin:
         if not self.has_compiled_step("dflash_traj_forward"):
             # Compile the conditionally-fired traj forward with the rest of this
             # first window's graphs; its first fire must never compile mid-stream.
-            # Writes the first decode slot, which the verify below overwrites.
+            # Writes the first decode slot, which the verify below overwrites. Clone
+            # the prefill's live graph outputs first: running another graph would
+            # invalidate them.
+            logits, target_hidden = logits.clone(), target_hidden.clone()
             self._dflash_traj_forward(
                 traj_start_token, position_ids, torch.tensor([num_input_tokens], device=device)
             )
