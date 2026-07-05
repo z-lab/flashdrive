@@ -355,17 +355,29 @@ class DFlashMixin:
     ) -> None:
         """Run the 1-token trajectory-start step through the target, for its KV only.
 
-        Runs eagerly on purpose: it only fires when the verify did not piggyback
-        the trajectory token's KV, which is too rare to keep a compiled graph
-        warm — a lazily compiled version stalls the first such window mid-stream
-        by ~15 s (the compile) to save ~20 ms on a minority of windows.
+        Fires only when the verify did not piggyback the traj token's KV (~5-30%
+        of windows). The driver warms it during the prefill-only first window: a
+        conditionally-fired compiled primitive must never pay its first compile
+        mid-stream (a ~15 s stall).
         """
-        self.vlm.model.language_model(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            past_key_values=self._past_key_values,
-            cache_position=cache_position,
-            use_cache=True,
+
+        def traj_forward_fn(b: dict[str, Any]) -> torch.Tensor:
+            return self.vlm.model.language_model(
+                input_ids=b["input_ids"],
+                position_ids=b["position_ids"],
+                past_key_values=self._past_key_values,
+                cache_position=b["cache_position"],
+                use_cache=True,
+            ).last_hidden_state
+
+        self._compiled_step(
+            "dflash_traj_forward",
+            {
+                "input_ids": input_ids,
+                "position_ids": position_ids,
+                "cache_position": cache_position,
+            },
+            traj_forward_fn,
         )
 
     def _dflash_block_step(
