@@ -602,11 +602,7 @@ class DFlashMixin:
         )
         dflash_output_ids[:, :num_input_tokens] = self.tokenizer.pad_token_id
 
-        # Forbid <cot_end> as the first generated token: a zero-token CoC is never
-        # valid, and greedy decoding otherwise collapses to one on Alpamayo R1.
-        first_logits = logits.unsqueeze(1)
-        first_logits[:, :, self._dflash_stop_token_id] = float("-inf")
-        first_token = sample_tokens(first_logits, self._dflash_traj_mask, temperature, top_p)
+        first_token = sample_tokens(logits.unsqueeze(1), self._dflash_traj_mask, temperature, top_p)
         dflash_output_ids[:, num_input_tokens : num_input_tokens + 1] = first_token
 
         dflash_output_ids, current_seq_len, traj_cached = self._dflash_decode_loop(
